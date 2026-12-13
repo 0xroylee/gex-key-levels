@@ -19,8 +19,17 @@ from ..model import (
 )
 
 
-@lru_cache(maxsize=1)
+_certificate_lock = Lock()
+
+
 def _ascii_certificate(source):
+    # Concurrent cache misses must share one live TemporaryDirectory.
+    with _certificate_lock:
+        return _cached_certificate(source)
+
+
+@lru_cache(maxsize=1)
+def _cached_certificate(source):
     directory = TemporaryDirectory(prefix="gex-ca-")
     target = Path(directory.name) / "cacert.pem"
     if not str(target).isascii():

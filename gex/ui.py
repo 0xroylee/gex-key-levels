@@ -13,6 +13,7 @@ import tkinter as tk
 from . import __version__, presentation as board
 from .config import normalize_symbol
 from .crowding_view import CrowdingPanel
+from .diagnostics_view import DiagnosticsPanel
 from .export import save_board
 from .i18n import LOCALES, Translator, error_message
 from .providers import PROVIDER_LABELS
@@ -113,6 +114,7 @@ class Viewer:
         self.sentiment_body = None
         self.crowding = CrowdingPanel(self)
         self.updates = UpdatePanel(self)
+        self.diagnostics = DiagnosticsPanel(self)
         options = self.config["sentiment"]
         self.sentiment_feed = SentimentFeed(options, settings.data_dir / "cnn-cache.json") if options["enabled"] and not disable_cnn else None
         if not self.sentiment_feed:
@@ -162,7 +164,8 @@ class Viewer:
         for a, b, y, color in [(11, 22, 6, self.colors.up_text), (11, 17, 11, self.colors.up_text),
                                (5, 11, 16, self.colors.down_text), (1, 11, 21, self.colors.down_text)]:
             mark.create_line(a, y, b, y, width=2, fill=color)
-        self.label(top, self.t("app.title"), 16, bg=self.colors.ground, bold=True).pack(side="left")
+        title = self.label(top, self.t("app.title"), 16, bg=self.colors.ground, bold=True)
+        title_width = title.winfo_reqwidth()
 
         style = ttk.Style(self.window)
         style.theme_use("clam")
@@ -182,6 +185,16 @@ class Viewer:
         self.export_button = self.button(top, self.t("ui.export"), self.export_board)
         self.export_button.pack(side="right", padx=(0, 4))
         self.updates.build(top)
+        self.diagnostic_button = self.button(top, self.t("diag.title"), self.diagnostics.open)
+        self.diagnostic_button.pack(side="right", padx=(0, 5))
+        title.pack(side="left", fill="x", expand=True)
+
+        def fit_title(event):
+            text = self.t("app.title") if event.width >= title_width else "GEX"
+            if event.widget.cget("text") != text:
+                event.widget.configure(text=text)
+
+        title.bind("<Configure>", fit_title)
         self.refresh_button = self.button(commands, self.t("ui.refresh"), self.refresh, True)
         self.refresh_button.pack(side="right")
         self.copy_button = self.button(commands, self.t("ui.copy"), self.copy_report)
@@ -259,6 +272,7 @@ class Viewer:
         keys = tk.Frame(detail, bg=self.colors.panel)
         keys.grid(row=2, column=0, sticky="ew", padx=12)
         self.key_tiles = []
+        captions = []
         for col, (title, tone) in enumerate(((self.t("level.flip"), self.colors.gold),
                                              (self.t("level.positive"), self.colors.up_text),
                                              (self.t("level.negative"), self.colors.down_text))):
@@ -271,14 +285,22 @@ class Viewer:
             hint = self.label(caption, "?", 9, fg=self.colors.muted, bg=self.colors.raised, cursor="question_arrow", padx=5)
             hint.pack(side="right", padx=(4, 0))
             caption_text.pack(side="left", fill="x", expand=True)
-            caption.bind("<Configure>", lambda event, item=caption_text: item.configure(wraplength=max(90, event.width - 28)))
+            captions.append(caption_text)
             tooltip(hint, self.t(TIPS[col]), self.font, self.colors)
             top_value = self.label(frame, "—", 13, bg=self.colors.card, bold=True)
             sub_value = self.label(frame, bg=self.colors.card, fg=self.colors.muted, size=9, justify="left")
             top_value.pack(fill="x", padx=9)
             sub_value.pack(fill="x", padx=9, pady=(1, 6))
-            frame.bind("<Configure>", lambda event, item=sub_value: item.configure(wraplength=max(115, event.width - 18)))
             self.key_tiles.append((top_value, sub_value))
+
+        def fit_tiles(event):
+            # Use the whole row so rounding between equal-width columns cannot loop.
+            width = event.width // 3
+            for caption, (_, sub) in zip(captions, self.key_tiles):
+                caption.configure(wraplength=max(90, width - 56))
+                sub.configure(wraplength=max(115, width - 27))
+
+        keys.bind("<Configure>", fit_tiles)
 
         self.summary = self.label(detail, size=10, justify="left", wraplength=650)
         self.summary.grid(row=3, column=0, sticky="ew", padx=12, pady=(7, 4))
@@ -622,6 +644,7 @@ class Viewer:
         self.paint_panel()
         self.paint_sentiment()
         self.updates.render_dialog()
+        self.diagnostics.render_dialog()
         if self.sentiment_popup and self.sentiment_popup.winfo_exists():
             self.sentiment_popup.title(self.t("cnn.title"))
             self.sentiment_popup.configure(bg=self.colors.panel)
@@ -808,6 +831,7 @@ class Viewer:
                     self.draw_sentiment_detail()
         self.crowding.tick()
         self.updates.tick()
+        self.diagnostics.tick()
         self.window.after(250, self.tick)
 
     def paint_sentiment(self):

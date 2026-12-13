@@ -146,9 +146,11 @@ def fetch_short_interest(symbol):
 
 @lru_cache(maxsize=1)
 def yahoo_transport():
-    from yfinance.data import YfData
+    # Start with the same package import as the quote worker. Importing its
+    # submodule directly can race yfinance initialization on a cold start.
+    import yfinance as yf
 
-    class PositioningData(YfData):
+    class PositioningData(yf.data.YfData):
         """Keep cookie negotiation and its lock separate from the GEX option-chain client."""
 
     return PositioningData()

@@ -154,15 +154,19 @@ class ReleaseRedirect(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def fetch_release_metadata():
+    request = Request(LATEST, headers={"Accept": "application/vnd.github+json", "User-Agent": "GEX-Key-Levels"})
+    with build_opener(ReleaseRedirect()).open(request, timeout=TIMEOUT) as response:
+        body = response.read(MAX_JSON + 1)
+    if len(body) > MAX_JSON:
+        raise UpdateError("Release metadata is too large")
+    return json.loads(body)
+
+
 def check_latest():
     """Network/JSON errors return a silent failure distinct from no update."""
-    request = Request(LATEST, headers={"Accept": "application/vnd.github+json", "User-Agent": "GEX-Key-Levels"})
     try:
-        with build_opener(ReleaseRedirect()).open(request, timeout=TIMEOUT) as response:
-            body = response.read(MAX_JSON + 1)
-        if len(body) > MAX_JSON:
-            raise UpdateError("Release metadata is too large")
-        return True, parse_release(json.loads(body))
+        return True, parse_release(fetch_release_metadata())
     except (OSError, ValueError, HTTPException):
         LOG.debug("Update check unavailable", exc_info=True)
         return False, None
