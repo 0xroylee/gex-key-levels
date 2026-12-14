@@ -1,5 +1,6 @@
 from datetime import datetime
 from pathlib import Path
+from email.message import Message
 import socket
 import ssl
 from tempfile import TemporaryDirectory
@@ -48,9 +49,9 @@ class NetworkTests(TestCase):
             (TimeoutError(), "diag.timeout"),
             (URLError(socket.gaierror()), "diag.dns"),
             (ssl.SSLError("test"), "diag.ssl"),
-            (HTTPError("", 429, "", {}, None), "diag.rate"),
-            (HTTPError("", 407, "", {}, None), "diag.proxy_error"),
-            (HTTPError("", 403, "", {}, None), "diag.http"),
+            (HTTPError("", 429, "", Message(), None), "diag.rate"),
+            (HTTPError("", 407, "", Message(), None), "diag.proxy_error"),
+            (HTTPError("", 403, "", Message(), None), "diag.http"),
             (ProviderError("error.yahoo_rate"), "diag.rate"),
             (ValueError("missing"), "diag.invalid"),
         ]
@@ -86,6 +87,7 @@ class NetworkTests(TestCase):
             self.assertEqual(item[0], "fast")
             scan.events.put(item)
             scan.poll()
+            assert scan.results["fast"] is not None
             self.assertTrue(scan.results["fast"].success)
             self.assertFalse(scan.done)
             with patch.object(d, "monotonic", return_value=scan.deadline):
@@ -94,6 +96,7 @@ class NetworkTests(TestCase):
             gate.set()
             scan.events.put(scan.events.get(timeout=3))
             scan.poll()
+            assert scan.results["slow"] is not None
             self.assertEqual(scan.results["slow"].detail.key, "diag.timeout")
         finally:
             gate.set()
@@ -118,6 +121,7 @@ class NetworkTests(TestCase):
             try:
                 panel = app.diagnostics
                 panel.open()
+                assert panel.dialog is not None and panel.scan is not None
                 panel.dialog.geometry("+12000+12000")
                 for _ in panel.scan.results:
                     name, result = panel.scan.events.get(timeout=3)
@@ -136,6 +140,6 @@ class NetworkTests(TestCase):
                     root.update_idletasks()
                     localized = Translator(language)
                     self.assertEqual(panel.copy.cget("text"), localized("diag.copy"))
-                    self.assertEqual(app.diagnostic_button.cget("text"), localized("diag.title"))
+                    self.assertEqual(app.more_menu.entrycget(app.diagnostic_index, "label"), localized("diag.title"))
             finally:
                 app.close()

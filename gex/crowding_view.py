@@ -1,10 +1,9 @@
 """Compact positioning strip and theme-aware chart for the selected symbol."""
-from datetime import date
-from io import BytesIO
 from queue import Empty
 from time import monotonic
 import tkinter as tk
 
+from .charts import trend_chart
 from .crowding import CrowdingFeed, source_keys
 
 
@@ -12,45 +11,16 @@ def display(value, format_spec):
     return format(value, format_spec) if value is not None else "N/A"
 
 
-def trend_image(history, colors):
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.dates import AutoDateLocator, DateFormatter
-    from matplotlib.figure import Figure
-    from matplotlib.ticker import PercentFormatter
-    from PIL import Image
-
-    figure = Figure(figsize=(5.5, 2.05), dpi=110, facecolor=colors.card)
-    chart = figure.subplots()
-    chart.set_facecolor(colors.card)
-    dates = [date.fromisoformat(day) for day, _ in history]
-    values = [value for _, value in history]
-    chart.plot(dates, values, color=colors.blue, linewidth=2, marker="o", markersize=2.5)
-    chart.yaxis.set_major_formatter(PercentFormatter(100, decimals=0))
-    chart.xaxis.set_major_locator(AutoDateLocator(minticks=3, maxticks=6))
-    chart.xaxis.set_major_formatter(DateFormatter("%m-%d"))
-    chart.grid(axis="y", color=colors.grid, alpha=.8)
-    chart.tick_params(colors=colors.muted, labelsize=8)
-    chart.spines[["right", "top"]].set_visible(False)
-    for side in ("left", "bottom"):
-        chart.spines[side].set_color(colors.rule)
-    figure.tight_layout(pad=.8)
-    buffer = BytesIO()
-    FigureCanvasAgg(figure).print_png(buffer)
-    with Image.open(buffer) as bitmap:
-        return bitmap.copy()
-
-
 class CrowdingPanel:
     def __init__(self, viewer):
         self.viewer = viewer
         self.feed = CrowdingFeed()
         self.entries = {}
+        self.prune()
         self.target = None
         self.next_request = 0
         self.popup = None
         self.body = None
-        self.chart = None
-        self.chart_key = None
         self.include_in_copy = tk.BooleanVar(master=viewer.window, value=False)
 
     def build(self, parent):
@@ -77,6 +47,15 @@ class CrowdingPanel:
 
         bar.bind("<Configure>", wrap)
 
+    def prune(self):
+        v = self.viewer
+        active = {pair for symbol in v.config["watchlist"] for pair in source_keys(symbol).items()}
+        if v.provider == "demo" or not v.config["yahoo"]["allow_network"]:
+            active.clear()
+        self.entries = {pair: data for pair, data in self.entries.items() if pair in active}
+        self.active = active
+        self.feed.retain(active)
+
     def get(self, source):
         key = source_keys(self.viewer.selected).get(source)
         result = self.entries.get((source, key)) if self.viewer.provider != "demo" else None
@@ -89,7 +68,11 @@ class CrowdingPanel:
         return near, full
 
     def full_metric(self, full, key):
-        return display(full.get(key), ".2f") if full else self.viewer.t("crowd.pending_all")
+        if full:
+            return display(full.get(key), ".2f")
+        if self.viewer.selected not in self.viewer.comparing:
+            return self.viewer.t("crowd.unloaded")
+        return self.viewer.t("status.unavailable" if self.viewer.selected in self.viewer.errors else "crowd.pending_all")
 
     def tick(self):
         v = self.viewer
@@ -104,6 +87,8 @@ class CrowdingPanel:
                 source, key, value = self.feed.messages.get_nowait()
             except Empty:
                 break
+            if (source, key) not in self.active:
+                continue
             same = self.entries.get((source, key)) == value
             self.entries[source, key] = value
             changed |= not same and source_keys(v.selected).get(source) == key
@@ -148,7 +133,8 @@ class CrowdingPanel:
         return f"{payload.get('date') or 'N/A'}{self.viewer.t('crowd.cached') if reading and reading.stale else ''}"
 
     def draw_detail(self, v, near, full):
-        from PIL import ImageTk
+        if self.popup is None or self.body is None:
+            return
 
         t, colors = v.t, v.colors
         self.popup.title(t("crowd.title"))
@@ -165,11 +151,7 @@ class CrowdingPanel:
                     average=self.as_pct(volume.get("average")), rank=self.as_pct(volume.get("percentile"))))
         history = volume.get("history")
         if history:
-            chart_key = (history, colors.name)
-            if chart_key != self.chart_key:
-                self.chart = ImageTk.PhotoImage(trend_image(history, colors), master=self.popup)
-                self.chart_key = chart_key
-            tk.Label(self.body, image=self.chart, bg=colors.card).pack(fill="x", pady=(4, 6))
+            trend_chart(self.body, history, colors, v.font).pack(fill="x", pady=(4, 6))
         self.line(t("crowd.interest", value=display(interest.get("shares"), ",.0f"),
                     date=self.date_label("interest", interest)))
         self.line(t("crowd.yahoo_detail", value=self.as_pct(yahoo.get("float_pct"), ".2f"),

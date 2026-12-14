@@ -100,6 +100,7 @@ class IndexFuturesTests(TestCase):
         sample = DemoProvider().snapshot("SPX", self.now)
         sample.spot, sample.quote_at, sample.quote_label, sample.change_pct = price, stamp, label, change
         card = board_data(sample, Settings().values["analysis"])
+        assert card["change_pct"] is not None
         self.assertAlmostEqual(card["change_pct"], 100/120)
         for language in LOCALES:
             report = clipboard_report(card, translate=Translator(language))

@@ -23,8 +23,8 @@ def main():
         t = Translator(settings.language)
         selected = args.provider or settings.values["provider"]
         if args.check:
-            if hasattr(sys.stdout, "reconfigure"):
-                sys.stdout.reconfigure(encoding="utf-8")
+            if callable(reconfigure := getattr(sys.stdout, "reconfigure", None)):
+                reconfigure(encoding="utf-8")
             provider = make_provider(selected, settings.values | {"_runtime_data_dir": settings.data_dir})
             try:
                 snapshot = provider.snapshot(normalize_symbol(args.check), datetime.now(UTC),
@@ -51,8 +51,8 @@ def main():
         return 0
     except (OSError, ValueError, KeyError, TypeError, ImportError) as error:
         if sys.stderr is not None:
-            if hasattr(sys.stderr, "reconfigure"):
-                sys.stderr.reconfigure(encoding="utf-8")
+            if callable(reconfigure := getattr(sys.stderr, "reconfigure", None)):
+                reconfigure(encoding="utf-8")
             print(f"GEX: {t(error_message(error, 'error.startup'))}", file=sys.stderr)
         else:
             from tkinter import messagebox

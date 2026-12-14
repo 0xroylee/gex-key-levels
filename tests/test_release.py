@@ -35,13 +35,15 @@ class ReleaseTests(TestCase):
             return snapshot(ticker, now, coverage)
         worker = QuoteWorker()
         try:
-            worker.latest_generation = 1
-            request = Refresh(1, "yahoo", Settings().values, ("UNKNOWN", "SPY"), "UNKNOWN")
-            with patch.object(source, "snapshot", side_effect=some_fail):
-                worker.refresh(request, source, {})
-            messages = list(worker.messages.queue)
-            self.assertTrue(any(event == "symbol_error" and payload[0] == "UNKNOWN" for _, event, payload in messages))
-            self.assertTrue(any(event == "card" and payload["symbol"] == "SPY" for _, event, payload in messages))
+            with patch("gex.worker.make_provider", return_value=source), patch.object(source, "snapshot", side_effect=some_fail):
+                for symbol in ("UNKNOWN", "SPY"):
+                    worker.requests.put(Refresh("yahoo", Settings().values, symbol, "near"))
+                failed = worker.messages.get(timeout=3)
+                success = worker.messages.get(timeout=3)
+            self.assertIsNotNone(failed.error)
+            self.assertEqual(failed.request.symbol, "UNKNOWN")
+            assert success.card is not None
+            self.assertEqual(success.card["symbol"], "SPY")
         finally:
             worker.close()
 

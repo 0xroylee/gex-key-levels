@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections import Counter
 from datetime import UTC, datetime, time as hour
 from functools import lru_cache
+from itertools import repeat
 from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
@@ -39,6 +39,20 @@ def _cached_certificate(source):
     return directory, target
 
 
+def certificate_session(certificate: Path):
+    from curl_cffi.requests import Session
+    # curl_cffi accepts a CA path at runtime but annotates the constructor as bool.
+    return Session(impersonate="chrome", verify=str(certificate))  # ty: ignore[invalid-argument-type]
+
+
+def option_rows(table):
+    # Stream just the fields we use. Missing vendor columns keep their previous defaults.
+    names = ("contractSymbol", "contractSize", "openInterest", "volume", "gamma",
+             "strike", "impliedVolatility", "multiplier")
+    return zip(*(table[name] if name in table else repeat(100 if name == "multiplier" else None, len(table))
+                 for name in names))
+
+
 class YahooProvider(OptionChainProvider):
     """Unofficial, permission-gated access via the yfinance package."""
 
@@ -58,6 +72,7 @@ class YahooProvider(OptionChainProvider):
             ticker_factory = yf.Ticker
         self.ticker_factory = ticker_factory
         self.cache = {}
+        self.cancelled = None
         self.last_request = None
         self.rate_limited_until = 0.0
         self._request_lock = Lock()
@@ -75,9 +90,8 @@ class YahooProvider(OptionChainProvider):
         if source.isascii():
             return False
         try:
-            from curl_cffi.requests import Session
             _, certificate = _ascii_certificate(source)
-            session = Session(impersonate="chrome", verify=str(certificate))
+            session = certificate_session(certificate)
         except (ImportError, OSError):
             from requests import Session
             session = Session()
@@ -140,7 +154,9 @@ class YahooProvider(OptionChainProvider):
             return price, at, "quote.yahoo"
         history = self._request(ticker.history, period="5d", interval="5m", prepost=True,
                                 auto_adjust=False, timeout=8)
-        prices = history["Close"].dropna() if "Close" in history else []
+        if "Close" not in history:
+            raise ProviderError("error.yahoo_price")
+        prices = history["Close"].dropna()
         if len(prices):
             price = number(prices.iloc[-1])
             timestamp = prices.index[-1].to_pydatetime()
@@ -150,10 +166,23 @@ class YahooProvider(OptionChainProvider):
                 return price, timestamp, "quote.yahoo_latest"
         raise ProviderError("error.yahoo_price")
 
+    def retain(self, symbols, cancelled, selected=None):
+        self.cancelled = cancelled
+        allowed = {"^" + s if s in SYMBOLS else s for s in symbols}
+        now = monotonic()
+        self.cache = {k: v for k, v in self.cache.items() if k[0] in allowed and v[0] > now}
+        # Displayed aggregates live in the dashboard. Only the current selection
+        # can reuse raw tables for additional expiries during the cache interval.
+        for (ticker, _), (_, _, listed, chains) in self.cache.items():
+            if ticker.removeprefix("^") != selected and len(chains) > 1:
+                first = chains[listed[0]]
+                chains.clear()
+                chains[listed[0]] = first
+
     def _first_chain(self, ticker, now):
         key = (ticker, now.astimezone(NY).date())
         cached = self.cache.get(key)
-        if cached and cached[0] > monotonic():
+        if cached and cached[0] > monotonic() and expiry_close(cached[2][0]) > now:
             return cached[1:]
         self.cache = {k: v for k, v in self.cache.items() if v[0] > monotonic()}
         symbol = ticker.replace(".", "-")
@@ -165,8 +194,10 @@ class YahooProvider(OptionChainProvider):
             raise ProviderUnavailable("error.yahoo_expiries") from error
         if not listed or first.calls is None or first.puts is None:
             raise ProviderError("error.yahoo_chain")
-        self.cache[key] = (monotonic() + self.options["cache_seconds"], handle, listed, {listed[0]: first})
-        return self.cache[key][1:]
+        entry = (handle, listed, {listed[0]: first})
+        if self.options["cache_seconds"] and not (self.cancelled and self.cancelled.is_set()):
+            self.cache[key] = (monotonic() + self.options["cache_seconds"], *entry)
+        return entry
 
     def _index_quote(self, ticker, now):
         mark = self.marks.lookup(ticker, now)
@@ -216,9 +247,14 @@ class YahooProvider(OptionChainProvider):
         warnings, loaded = [], []
         for expiry in selected:
             try:
-                if expiry not in chains:
-                    chains[expiry] = self._request(handle.option_chain, expiry.isoformat())
-                chain = chains[expiry]
+                if self.cancelled and self.cancelled.is_set():
+                    break
+                chain = chains.get(expiry)
+                if chain is None:
+                    chain = self._request(handle.option_chain, expiry.isoformat())
+                    if self.cancelled and self.cancelled.is_set():
+                        break
+                    chains[expiry] = chain
                 if chain.calls is None or chain.puts is None:
                     raise ProviderError("error.chain_empty")
             except ProviderError:
@@ -229,24 +265,22 @@ class YahooProvider(OptionChainProvider):
             loaded.append(expiry)
             years = (expiry_close(expiry) - now).total_seconds() / YEAR_SECONDS
             for side, table in (("C", chain.calls), ("P", chain.puts)):
-                rows = table.to_dict("records")
                 seen = set()
-                for row in rows:
-                    identifier = row.get("contractSymbol")
+                for identifier, size, oi, volume, raw_gamma, strike, sigma, multiplier in option_rows(table):
                     if identifier and identifier in seen:
                         continue
                     if identifier:
                         seen.add(identifier)
-                    if row.get("contractSize") not in {"REGULAR", None}:
+                    if size not in {"REGULAR", None}:
                         continue
                     result.expected[expiry] += 1
-                    result.add_activity(expiry, side, row.get("openInterest"), row.get("volume"))
-                    gamma = number(row.get("gamma"))
-                    strike, sigma = number(row.get("strike")), number(row.get("impliedVolatility"))
+                    result.add_activity(expiry, side, oi, volume)
+                    gamma = number(raw_gamma)
+                    strike, sigma = number(strike), number(sigma)
                     if gamma is None and strike and sigma:
                         gamma = black_scholes_gamma(spot, strike, sigma, years,
                                                    self.analysis["risk_free_rate"], self.analysis["dividend_yield"])
-                    parsed = contract(expiry, strike, side, gamma, row.get("openInterest"), row.get("multiplier", 100))
+                    parsed = contract(expiry, strike, side, gamma, oi, multiplier)
                     if parsed:
                         result.contracts.append(parsed)
         if not result.contracts:

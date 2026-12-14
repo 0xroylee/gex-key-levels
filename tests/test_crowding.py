@@ -10,11 +10,12 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import pandas as pd
 import requests
 
 from gex import crowding as c
 from gex.config import Settings
-from gex.crowding_view import trend_image
+from gex.charts import trend_chart
 from gex.i18n import LOCALES, Translator
 from gex.model import ChainSnapshot, OptionContract
 from gex.presentation import board_data, clipboard_report
@@ -141,6 +142,7 @@ class CrowdingDataTests(TestCase):
             ticker.add_activity(day, side, oi, vol)
         model = board_data(ticker, Settings().values["analysis"], full=True)
         self.assertEqual(model["front"]["put_call"], {"oi": 1.5, "volume": .25})
+        assert model["all"] is not None
         self.assertEqual(model["all"]["put_call"], {"oi": .6, "volume": 1})
         self.assertEqual(model["front"]["title_key"], "chart.0dte")
         self.assertFalse(model["front"]["levels"])
@@ -156,9 +158,9 @@ class CrowdingDataTests(TestCase):
         front, back = now.date(), now.date() + timedelta(days=1)
 
         def table(open_interest, volume):
-            return Mock(to_dict=Mock(return_value=[
+            return pd.DataFrame([
                 {"strike": 100, "gamma": 0.02, "openInterest": open_interest, "volume": volume}
-            ]))
+            ])
 
         front_chain = SimpleNamespace(calls=table(100, 8), puts=table(150, 2))
         back_chain = SimpleNamespace(calls=table(200, 12), puts=table(30, 18))
@@ -172,8 +174,11 @@ class CrowdingDataTests(TestCase):
         self.assertEqual(full.activity[back, "P"], (30, 18))
         self.assertNotIn((back, "P"), near.activity)
         card = board_data(full, settings["analysis"], full=True)
+        assert card["all"] is not None
         self.assertEqual(card["all"]["put_call"], {"oi": .6, "volume": 1})
-        self.assertEqual(board_data(near, settings["analysis"], previous=card)["all"]["put_call"],
+        retained = board_data(near, settings["analysis"], previous=card)["all"]
+        assert retained is not None
+        self.assertEqual(retained["put_call"],
                          {"oi": .6, "volume": 1})
 
     def test_generic_provider_open_interest_falls_back_without_double_counting(self):
@@ -190,6 +195,7 @@ class CrowdingDataTests(TestCase):
         ticker.add_activity(front, "P", 150, None)
         card = board_data(ticker, Settings().values["analysis"], full=True)
         self.assertEqual(card["front"]["put_call"], {"oi": 1.5, "volume": None})
+        assert card["all"] is not None
         self.assertEqual(card["all"]["put_call"], {"oi": .6, "volume": None})
 
 
@@ -209,37 +215,46 @@ class CrowdingPresentationTests(TestCase):
 
     def test_themed_trend_and_viewer_startup(self):
         history = [["2026-12-08", 47.5], ["2026-12-09", 58], ["2026-12-10", 45.3]]
-        self.assertNotEqual(trend_image(history, LIGHT).getpixel((0, 0)),
-                            trend_image(history, DARK).getpixel((0, 0)))
         try:
             window = tk.Tk()
         except tk.TclError as error:
             self.skipTest(str(error))
         window.geometry("+12000+12000")
+        for colors in (LIGHT, DARK):
+            chart = trend_chart(window, history, colors, "TkDefaultFont")
+            chart.pack()
+            window.update_idletasks()
+            self.assertEqual(chart.cget("bg"), colors.card)
+            self.assertTrue(chart.find_all())
+            chart.destroy()
         with TemporaryDirectory() as temporary:
             settings = Settings(Path(temporary) / "config.json")
             settings.values.update(language="zh-CN", watchlist=["SPX", "NVDA"], selected_symbol="SPX")
             viewer = Viewer(window, settings, provider="demo", disable_cnn=True)
             try:
                 deadline = monotonic() + 4
-                while "SPX" not in viewer.cards and monotonic() < deadline:
+                while viewer.plan.active and monotonic() < deadline:
                     window.update()
+                self.assertIsNone(viewer.plan.active)
                 self.assertIn("SPX", viewer.cards)
                 self.assertEqual(viewer.crowding.target, None)
                 self.assertFalse(viewer.crowding.feed.threads)
                 self.assertIn("SPY", viewer.crowding.button.cget("text"))
                 viewer.crowding.open()
+                assert viewer.crowding.popup is not None
                 self.assertTrue(viewer.crowding.popup.winfo_exists())
                 viewer.toggle_theme()
                 self.assertEqual(viewer.crowding.popup.cget("bg"), DARK.panel)
                 self.assertEqual(viewer.crowding.values[3].cget("text"), "N/A")
                 legacy = board_data(DemoProvider().snapshot("NVDA", datetime.now(UTC), "all"),
                                     settings.values["analysis"], full=True)
-                legacy["all"].pop("put_call")
+                legacy["all"] = None
                 viewer.cards["NVDA"] = legacy
                 with patch.object(viewer, "request") as request:
                     viewer.select("NVDA")
-                    request.assert_called_once_with(("NVDA",))
+                    request.assert_not_called()
+                    viewer.toggle_comparison()
+                    request.assert_called_once_with(())
                 self.assertIn("待汇总", viewer.crowding.values[2].cget("text"))
                 self.assertEqual(viewer.crowding.values[3].cget("text"), "不适用（仅指数 ES/NQ）")
             finally:

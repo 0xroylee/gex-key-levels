@@ -20,7 +20,7 @@ class DiagnosticsPanel:
         self.dialog = tk.Toplevel(root)
         self.dialog.transient(root)
         self.dialog.geometry(f"{min(790, root.winfo_screenwidth()-60)}x{min(625, root.winfo_screenheight()-95)}")
-        self.dialog.bind("<Escape>", lambda event: self.dialog.destroy())
+        self.dialog.bind("<Escape>", lambda event, dialog=self.dialog: dialog.destroy())
         if not self.scan or self.scan.done:
             self.start()
         self.render_dialog()
@@ -71,6 +71,8 @@ class DiagnosticsPanel:
 
     def paint(self):
         t = self.viewer.t
+        if self.scan is None:
+            return
         results = self.scan.results
         self.body.configure(state="normal")
         self.body.delete("1.0", "end")

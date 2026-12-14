@@ -33,6 +33,17 @@ class DashboardTests(TestCase):
         self.assertIn("近端负 Gamma", clipboard_report(card, translate=t))
         self.assertNotIn("近端负 Gamma", clipboard_report(card, "long", t))
 
+    def test_synthetic_activity_matches_each_reported_contract(self):
+        for symbol in ("SPY", "NDX", "SMH", "DEMO9"):
+            for coverage in ("near", "all"):
+                snapshot = DemoProvider().snapshot(symbol, self.now, coverage)
+                expected = snapshot.activity
+                snapshot.activity = {}
+                for row in snapshot.contracts:
+                    snapshot.add_activity(row.expiry, row.side, row.open_interest, row.open_interest // 12)
+                self.assertEqual(snapshot.activity, expected)
+                self.assertEqual(Counter(row.expiry for row in snapshot.contracts), snapshot.expected)
+
     def test_yahoo_gate_and_standardized_gamma(self):
         options = {**self.settings["yahoo"], "allow_network": False}
         with self.assertRaises(ProviderUnavailable):

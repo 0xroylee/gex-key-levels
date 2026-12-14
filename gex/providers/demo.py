@@ -24,7 +24,11 @@ class DemoProvider(OptionChainProvider):
             offset += 1
         selected = tuple(dates[:1] if coverage == "near" else dates)
         items = []
+        activity = {}
+        expected = Counter()
         for horizon, expiry in enumerate(selected, 1):
+            start = len(items)
+            totals = {"C": [0, 0], "P": [0, 0]}
             for index in range(-35, 36):
                 strike = center + index * step
                 modifier = index + (seed % 5) - 2
@@ -33,8 +37,11 @@ class DemoProvider(OptionChainProvider):
                     wing = max(0, modifier if side == "C" else -modifier)
                     oi = horizon * (100 + wing**2 * (9 + seed % 4))
                     items.append(OptionContract(expiry, strike, side, gamma, oi))
-        snapshot = ChainSnapshot(ticker, "demo", spot, None, now, "quote.demo", tuple(dates), selected,
-                                 items, Counter(item.expiry for item in items))
-        for item in items:
-            snapshot.add_activity(item.expiry, item.side, item.open_interest, item.open_interest // 12)
-        return snapshot
+                    # Synthetic sizes are already nonnegative integers.
+                    totals[side][0] += oi
+                    totals[side][1] += oi // 12
+            expected[expiry] = len(items) - start
+            for side, (interest, volume) in totals.items():
+                activity[expiry, side] = (interest, volume)
+        return ChainSnapshot(ticker, "demo", spot, None, now, "quote.demo", tuple(dates), selected,
+                             items, expected, activity=activity)

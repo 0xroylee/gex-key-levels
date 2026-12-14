@@ -3,7 +3,7 @@ from queue import Empty, Queue
 from threading import Thread
 import logging
 import os
-import platform
+import sys
 import subprocess
 import tkinter as tk
 import webbrowser
@@ -12,10 +12,10 @@ from .updater import InstallResult, REPO, check_latest, install_release, read_sk
 
 
 def reveal_folder(folder):
-    if platform.system() == "Windows":
+    if sys.platform == "win32":
         os.startfile(folder)
     else:
-        tool = "/usr/bin/open" if platform.system() == "Darwin" else "xdg-open"
+        tool = "/usr/bin/open" if sys.platform == "darwin" else "xdg-open"
         subprocess.Popen([tool, str(folder)])
 
 
@@ -34,7 +34,6 @@ class UpdatePanel:
 
     def build(self, top):
         self.button = self.viewer.button(top, "", self.click)
-        self.button.pack(side="right", padx=(0, 5))
         self.paint_button()
 
     def paint_button(self):
@@ -49,10 +48,11 @@ class UpdatePanel:
         elif self.release:
             text = v.t("update.available", version=self.release.tag)
         highlighted = bool(self.release or self.installed) and not self.installing
-        self.button.configure(text=text, bg=v.colors.primary if highlighted else v.colors.raised,
-                              activebackground=v.colors.primary if highlighted else v.colors.hover,
-                              fg=v.colors.primary_text if highlighted else v.colors.text,
-                              activeforeground=v.colors.primary_text if highlighted else v.colors.text,
+        if self.release or self.installing or self.installed:
+            self.button.pack(side="right", padx=(0, 4))
+        else:
+            self.button.pack_forget()
+        self.button.configure(text=text, style="Primary.TButton" if highlighted else "Board.TButton",
                               state="disabled" if self.installing else "normal")
 
     def start_check(self, manual=False):
@@ -88,7 +88,7 @@ class UpdatePanel:
         self.render_dialog()
 
     def render_dialog(self):
-        if not self.dialog or not self.dialog.winfo_exists():
+        if not self.dialog or not self.dialog.winfo_exists() or not self.release:
             return
         v = self.viewer
         t, colors, release = v.t, v.colors, self.release
@@ -128,6 +128,8 @@ class UpdatePanel:
         return bool(self.release and self.release.asset and self.release.asset.sha256)
 
     def skip(self):
+        if not self.release or not self.dialog:
+            return
         self.skipped = version_key(self.release.tag)
         skip_release(self.release)
         self.dialog.destroy()

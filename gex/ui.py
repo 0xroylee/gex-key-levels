@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from queue import Empty
 from tkinter import TclError, filedialog, font as tkfont, ttk
+from weakref import proxy
 from zoneinfo import ZoneInfo
 import ctypes
 import logging
@@ -11,17 +12,17 @@ import os
 import tkinter as tk
 
 from . import __version__, presentation as board
+from .charts import LevelChart
 from .config import normalize_symbol
 from .crowding_view import CrowdingPanel
 from .diagnostics_view import DiagnosticsPanel
 from .export import save_board
-from .i18n import LOCALES, Translator, error_message
+from .i18n import LOCALES, Translator, error_message, message
+from .model import NY
 from .providers import PROVIDER_LABELS
 from .sentiment import INDICATORS, SentimentFeed
 from .update_view import UpdatePanel
-from .worker import QuoteWorker
-
-
+from .worker import QuoteWorker, RefreshPlan
 from .theme import palette
 
 FONTS = {"zh-CN": "Microsoft YaHei UI", "zh-TW": "Microsoft JhengHei UI",
@@ -32,6 +33,8 @@ TIPS = ("hint.flip", "hint.positive", "hint.negative")
 
 
 def screen_font(window, language):
+    if window.tk.call("tk", "windowingsystem") == "aqua":
+        return tkfont.nametofont("TkDefaultFont", root=window).actual("family")
     preferred = FONTS[language]
     return preferred if preferred in tkfont.families(window) else "TkDefaultFont"
 
@@ -92,15 +95,16 @@ class Viewer:
         self.font = screen_font(window, self.t.language)
         self.provider = provider or self.config["provider"]
         self.selected = self.config["selected_symbol"]
-        self.cards = {}
+        self.cards: dict[str, board.BoardCard] = {}
         self.errors = {}
-        self.images = {}
         self.tiles = {}
-        self.active_image = None
-        self.image_ref = None
-        self.resize_job = None
-        self.copy_job = None
-        self.generation = None
+        self.comparing: set[str] = set()
+        self.next_expiry: datetime | None = None
+        self.tab = "front"
+        self.details = False
+        self.resize_job = self.copy_job = self.tick_job = None
+        self.plan = RefreshPlan()
+        self.tick_fast = False
         self.last_status = ("status.loading", self.colors.gold)
         self.status = tk.StringVar(value=self.t("status.loading"))
         self.chosen_provider = tk.StringVar(value=self.t(PROVIDER_LABELS[self.provider]))
@@ -112,9 +116,11 @@ class Viewer:
         self.sentiment_state = "cnn.loading"
         self.sentiment_popup = None
         self.sentiment_body = None
-        self.crowding = CrowdingPanel(self)
-        self.updates = UpdatePanel(self)
-        self.diagnostics = DiagnosticsPanel(self)
+        # Keep Tk variables out of cycles that a background worker could finalize.
+        owner = proxy(self)
+        self.crowding = CrowdingPanel(owner)
+        self.updates = UpdatePanel(owner)
+        self.diagnostics = DiagnosticsPanel(owner)
         options = self.config["sentiment"]
         self.sentiment_feed = SentimentFeed(options, settings.data_dir / "cnn-cache.json") if options["enabled"] and not disable_cnn else None
         if not self.sentiment_feed:
@@ -129,6 +135,7 @@ class Viewer:
         window.minsize(900, min(740, max(570, window.winfo_screenheight() - 76)))
         window.protocol("WM_DELETE_WINDOW", self.close)
         self.build()
+        self.bind_keys()
         self.rebuild_tiles()
         self.paint_panel()
         self.paint_sentiment()
@@ -145,77 +152,101 @@ class Viewer:
                         font=(self.font, size, "bold" if bold else "normal"), **options)
 
     def button(self, parent, text, action, primary=False, **options):
-        bg, fg = (self.colors.primary, self.colors.primary_text) if primary else (self.colors.raised, self.colors.text)
-        return tk.Button(parent, text=text, command=action, bg=bg, fg=fg, bd=0, relief="flat",
-                         activebackground=self.colors.primary if primary else self.colors.hover, activeforeground=fg,
-                         disabledforeground=self.colors.muted, highlightthickness=1, highlightbackground=self.colors.border,
-                         highlightcolor=self.colors.blue, cursor="hand2", padx=8, pady=5, font=(self.font, 9), **options)
+        role = "Primary.TButton" if primary else "Board.TButton"
+        return ttk.Button(parent, text=text, command=action, style=role, cursor="hand2", **options)
 
-    def build(self):
-        self.content = tk.Frame(self.window, bg=self.colors.ground)
-        self.content.pack(fill="both", expand=True)
-        top = tk.Frame(self.content, bg=self.colors.ground)
-        top.pack(fill="x", padx=17, pady=(9, 4))
-        commands = tk.Frame(self.content, bg=self.colors.ground)
-        commands.pack(fill="x", padx=17, pady=(0, 7))
-        mark = tk.Canvas(top, width=23, height=24, bg=self.colors.ground, highlightthickness=0)
-        mark.pack(side="left", padx=(0, 7))
-        mark.create_line(11, 3, 11, 22, fill=self.colors.muted)
-        for a, b, y, color in [(11, 22, 6, self.colors.up_text), (11, 17, 11, self.colors.up_text),
-                               (5, 11, 16, self.colors.down_text), (1, 11, 21, self.colors.down_text)]:
-            mark.create_line(a, y, b, y, width=2, fill=color)
-        title = self.label(top, self.t("app.title"), 16, bg=self.colors.ground, bold=True)
-        title_width = title.winfo_reqwidth()
-
+    def configure_style(self):
+        c = self.colors
         style = ttk.Style(self.window)
         style.theme_use("clam")
-        style.configure("Board.TCombobox", fieldbackground=self.colors.raised, background=self.colors.raised,
-                        foreground=self.colors.text, arrowcolor=self.colors.text, bordercolor=self.colors.rule, padding=4)
-        style.map("Board.TCombobox", fieldbackground=[("readonly", self.colors.raised)], foreground=[("readonly", self.colors.text)],
-                  selectbackground=[("readonly", self.colors.raised)], selectforeground=[("readonly", self.colors.text)])
-        style.configure("Board.Vertical.TScrollbar", background=self.colors.raised, troughcolor=self.colors.panel,
-                        bordercolor=self.colors.panel, arrowcolor=self.colors.muted, lightcolor=self.colors.raised, darkcolor=self.colors.raised,
-                        width=8, arrowsize=6)
-        self.language_box = ttk.Combobox(top, textvariable=self.chosen_language, width=13,
-                                         values=tuple(LOCALES.values()), style="Board.TCombobox", state="readonly")
-        self.language_box.pack(side="right")
-        self.language_box.bind("<<ComboboxSelected>>", self.change_language)
-        self.label(top, self.t("ui.language"), size=9, fg=self.colors.muted, bg=self.colors.ground).pack(side="right", padx=7)
-        self.button(top, self.t("theme." + self.colors.other().name), self.toggle_theme).pack(side="right", padx=7)
+        style.configure("Board.Vertical.TScrollbar", background=c.raised, troughcolor=c.panel,
+                        bordercolor=c.panel, arrowcolor=c.muted, width=8, arrowsize=6)
+        for name, bg, fg, border in (
+                ("Board.TButton", c.panel, c.text, c.rule),
+                ("Primary.TButton", c.primary, c.primary_text, c.primary),
+                ("Chart.TButton", c.ground, c.text, c.ground),
+                ("Active.TButton", c.selected, c.blue, c.blue),
+                ("Remove.TButton", c.card, c.muted, c.card),
+                ("Board.TMenubutton", c.panel, c.text, c.rule)):
+            small = name == "Remove.TButton"
+            style.configure(name, width=0, arrowcolor=fg, background=bg, foreground=fg, bordercolor=border, lightcolor=bg,
+                            darkcolor=bg, focuscolor=c.blue, relief="flat", anchor="center",
+                            padding=(3, 0) if small else (9, 5), font=(self.font, 11, "bold" if name in
+                            ("Primary.TButton", "Active.TButton") else "normal"))
+            style.map(name, background=[("disabled", c.raised), ("pressed", c.selected), ("active", c.hover)],
+                      foreground=[("disabled", c.muted), ("pressed", c.text), ("active", c.text)],
+                      bordercolor=[("focus", c.blue), ("active", c.border)], relief=[("pressed", "flat")])
+
+    def bind_keys(self):
+        modifier = "Command" if self.window.tk.call("tk", "windowingsystem") == "aqua" else "Control"
+
+        def shortcut(event, action):
+            if event.keysym == "c" and isinstance(event.widget, tk.Entry):
+                return
+            action()
+            return "break"
+
+        for key, action in (("r", self.refresh), ("k", lambda: self.entry.focus_set()),
+                            ("c", self.copy_report), ("e", lambda: self.export_button.invoke())):
+            self.window.bind(f"<{modifier}-{key}>", lambda event, fn=action: shortcut(event, fn))
+        for key, delta in (("Up", -1), ("Down", 1)):
+            self.window.bind(f"<{key}>", lambda event, step=delta: self.move_selection(event, step))
+
+    def move_selection(self, event, delta):
+        if isinstance(event.widget, tk.Entry) or not self.tiles:
+            return
+        symbols = self.config["watchlist"]
+        index = max(0, min(len(symbols) - 1, symbols.index(self.selected) + delta))
+        ticker = symbols[index]
+        if ticker != self.selected:
+            self.select(ticker)
+        self.tiles[ticker][0].focus_set()
+        self.reveal_watch_tile(self.tiles[ticker][0])
+        return "break"
+
+    def build(self):
+        c = self.colors
+        self.configure_style()
+        self.content = tk.Frame(self.window, bg=c.ground)
+        self.content.pack(fill="both", expand=True)
+        top = tk.Frame(self.content, bg=c.ground)
+        top.pack(fill="x", padx=17, pady=(10, 9))
+        self.label(top, "GEX", 17, bg=c.ground, bold=True).pack(side="left", padx=(0, 14))
+        more = ttk.Menubutton(top, text="•••", width=3, style="Board.TMenubutton", cursor="hand2", takefocus=True)
+        more.pack(side="right")
+        menu = self.more_menu = tk.Menu(more, tearoff=False)
+        more.configure(menu=menu)
+        for title, values, variable, action in (
+                ("ui.language", LOCALES.values(), self.chosen_language, self.change_language),
+                ("ui.template", [self.t(k) for k in TEMPLATES.values()], self.chosen_template, self.change_template),
+                ("ui.provider", [self.t(k) for k in PROVIDER_LABELS.values()], self.chosen_provider, self.change_source)):
+            submenu = tk.Menu(menu, tearoff=False)
+            for text in values:
+                submenu.add_radiobutton(label=text, value=text, variable=variable, command=action)
+            menu.add_cascade(label=self.t(title), menu=submenu)
+        menu.add_command(label=self.t("theme." + c.other().name), command=self.toggle_theme)
+        menu.add_command(label=self.auto_text.get(), command=self.toggle)
+        auto_index = menu.index("end")
+        assert auto_index is not None
+        self.auto_index = auto_index
+        menu.add_separator()
+        menu.add_command(label=self.t("diag.title"), command=self.diagnostics.open)
+        diagnostic_index = menu.index("end")
+        assert diagnostic_index is not None
+        self.diagnostic_index = diagnostic_index
+        menu.add_command(label=self.t("update.check"), command=self.updates.click)
         self.export_button = self.button(top, self.t("ui.export"), self.export_board)
-        self.export_button.pack(side="right", padx=(0, 4))
+        self.copy_button = self.button(top, self.t("ui.copy"), self.copy_report)
+        self.refresh_button = self.button(top, self.t("ui.refresh"), self.refresh, True)
+        for button in (self.export_button, self.copy_button, self.refresh_button):
+            button.pack(side="right", padx=(0, 6))
         self.updates.build(top)
-        self.diagnostic_button = self.button(top, self.t("diag.title"), self.diagnostics.open)
-        self.diagnostic_button.pack(side="right", padx=(0, 5))
-        title.pack(side="left", fill="x", expand=True)
-
-        def fit_title(event):
-            text = self.t("app.title") if event.width >= title_width else "GEX"
-            if event.widget.cget("text") != text:
-                event.widget.configure(text=text)
-
-        title.bind("<Configure>", fit_title)
-        self.refresh_button = self.button(commands, self.t("ui.refresh"), self.refresh, True)
-        self.refresh_button.pack(side="right")
-        self.copy_button = self.button(commands, self.t("ui.copy"), self.copy_report)
-        self.copy_button.pack(side="right", padx=(0, 6))
-        template = ttk.Combobox(commands, textvariable=self.chosen_template, width=20,
-                                values=tuple(self.t(key) for key in TEMPLATES.values()), style="Board.TCombobox", state="readonly")
-        template.pack(side="right", padx=(0, 6))
-        template.bind("<<ComboboxSelected>>", self.change_template)
-        pause = self.button(commands, "", self.toggle, textvariable=self.auto_text)
-        pause.pack(side="right", padx=(0, 7))
-        provider = ttk.Combobox(commands, textvariable=self.chosen_provider, width=15,
-                                values=tuple(self.t(key) for key in PROVIDER_LABELS.values()), style="Board.TCombobox", state="readonly")
-        provider.pack(side="right", padx=(0, 8))
-        provider.bind("<<ComboboxSelected>>", self.change_source)
-        tooltip(provider, self.t("ui.source_hint"), self.font, self.colors)
-        self.status_view = self.label(commands, size=9, fg=self.colors.muted, bg=self.colors.ground, textvariable=self.status)
-        self.status_view.pack(side="right", padx=(0, 4))
-        self.lamp = tk.Canvas(commands, width=11, height=13, bg=self.colors.ground, highlightthickness=0)
-        self.lamp.pack(side="right", padx=(4, 5))
-        self.lamp_dot = self.lamp.create_oval(2, 3, 9, 10, fill=self.colors.gold, outline="")
-
+        self.lamp = tk.Canvas(top, width=11, height=13, bg=c.ground, highlightthickness=0)
+        self.lamp.pack(side="left", padx=(0, 5))
+        self.lamp_dot = self.lamp.create_oval(2, 3, 9, 10, fill=c.gold, outline="")
+        self.label(top, size=11, fg=c.muted, bg=c.ground, textvariable=self.chosen_provider).pack(side="left")
+        self.status_view = self.label(top, size=11, fg=c.muted, bg=c.ground, textvariable=self.status)
+        self.status_view.pack(side="left", padx=9, fill="x", expand=True)
         layout = tk.Frame(self.content, bg=self.colors.ground)
         layout.pack(fill="both", expand=True, padx=17, pady=(0, 12))
         layout.grid_columnconfigure(1, weight=1)
@@ -226,7 +257,7 @@ class Viewer:
         self.label(sidebar, self.t("ui.watchlist"), 12, bold=True).pack(fill="x", padx=13, pady=(11, 7))
         add = tk.Frame(sidebar, bg=self.colors.panel)
         add.pack(fill="x", padx=10, pady=(0, 7))
-        entry = tk.Entry(add, textvariable=self.add_value, bg=self.colors.ground, fg=self.colors.text, insertbackground=self.colors.text,
+        self.entry = entry = tk.Entry(add, textvariable=self.add_value, bg=self.colors.ground, fg=self.colors.text, insertbackground=self.colors.text,
                          relief="flat", highlightbackground=self.colors.rule, highlightcolor=self.colors.blue, highlightthickness=1,
                          font=(self.font, 10), width=8)
         entry.pack(side="left", fill="x", expand=True, ipady=4)
@@ -258,10 +289,11 @@ class Viewer:
         detail.grid_rowconfigure(6, weight=1)
         heading = tk.Frame(detail, bg=self.colors.panel)
         heading.grid(row=0, column=0, sticky="ew", padx=12, pady=(9, 7))
-        self.title = self.label(heading, size=19, bold=True)
+        self.title = self.label(heading, size=21, bold=True)
         self.title.pack(side="left")
         self.quote_meta = self.label(heading, size=9, fg=self.colors.muted)
-        self.quote_meta.pack(side="right")
+        self.quote_meta.pack(side="right", padx=(8, 0), fill="x", expand=True)
+        self.quote_meta.configure(anchor="e", justify="right")
 
         self.auth_bar = tk.Frame(detail, bg=self.colors.raised)
         self.auth_bar.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 7))
@@ -287,7 +319,7 @@ class Viewer:
             caption_text.pack(side="left", fill="x", expand=True)
             captions.append(caption_text)
             tooltip(hint, self.t(TIPS[col]), self.font, self.colors)
-            top_value = self.label(frame, "—", 13, bg=self.colors.card, bold=True)
+            top_value = self.label(frame, "—", 15, bg=self.colors.card, bold=True)
             sub_value = self.label(frame, bg=self.colors.card, fg=self.colors.muted, size=9, justify="left")
             top_value.pack(fill="x", padx=9)
             sub_value.pack(fill="x", padx=9, pady=(1, 6))
@@ -302,27 +334,31 @@ class Viewer:
 
         keys.bind("<Configure>", fit_tiles)
 
-        self.summary = self.label(detail, size=10, justify="left", wraplength=650)
+        self.summary = self.label(detail, size=11, justify="left", wraplength=650)
         self.summary.grid(row=3, column=0, sticky="ew", padx=12, pady=(7, 4))
         self.far = self.label(detail, size=9, fg=self.colors.muted, justify="left", wraplength=650)
         self.far.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 5))
 
-        chart_header = tk.Frame(detail, bg=self.colors.ground)
-        chart_header.grid(row=5, column=0, sticky="ew", padx=12)
-        chart_header.grid_columnconfigure((0, 1), weight=1, uniform="chart")
-        self.chart_front = self.label(chart_header, size=10, bg=self.colors.ground, bold=True)
-        self.chart_full = self.label(chart_header, size=10, bg=self.colors.ground, bold=True)
-        self.chart_front.grid(row=0, column=0, sticky="w", padx=11, pady=5)
-        self.chart_full.grid(row=0, column=1, sticky="w", padx=11, pady=5)
-        chart_box = tk.Frame(detail, bg=self.colors.ground, width=400, height=145)
-        chart_box.grid(row=6, column=0, sticky="nsew", padx=12)
-        chart_box.pack_propagate(False)
-        self.chart = tk.Label(chart_box, bg=self.colors.panel, fg=self.colors.muted, font=(self.font, 10))
-        self.chart.pack(fill="both", expand=True)
-        chart_box.bind("<Configure>", self.resize)
+        header = tk.Frame(detail, bg=c.ground)
+        header.grid(row=5, column=0, sticky="ew", padx=12)
+        header.grid_columnconfigure((0, 1), weight=1, uniform="chart")
+        self.chart_front = self.button(header, "", lambda: self.show_tab("front"))
+        self.chart_full = self.button(header, "", lambda: self.show_tab("all"))
+        self.chart_front.grid(row=0, column=0, sticky="ew")
+        self.compare_button = self.button(header, "", self.toggle_comparison)
+        self.compare_button.grid(row=0, column=2)
+        self.info_button = self.button(header, "ⓘ", self.toggle_details)
+        self.info_button.configure(width=2)
+        self.info_button.grid(row=0, column=3, padx=(4, 0))
+        tooltip(self.info_button, self.t("chart.legend"), self.font, c)
+        self.chart = LevelChart(detail, c, self.font)
+        self.chart.grid(row=6, column=0, sticky="nsew", padx=12)
+        self.chart.bind("<Configure>", self.resize)
         detail.bind("<Configure>", lambda event: self.wrap_notes(event.width))
         self.tech = self.label(detail, size=8, fg=self.colors.muted, justify="left", wraplength=650)
         self.tech.grid(row=7, column=0, sticky="ew", padx=12, pady=(6, 8))
+        if not self.details:
+            self.tech.grid_remove()
         self.crowding.build(detail)
 
     def build_sentiment(self, parent):
@@ -347,10 +383,11 @@ class Viewer:
         for widget in self.watch_frame.winfo_children():
             widget.destroy()
         self.tiles.clear()
+        self.crowding.prune()
         for ticker in self.config["watchlist"]:
             tile = tk.Frame(self.watch_frame, bg=self.colors.ground, cursor="hand2", takefocus=True,
                             highlightthickness=1, highlightcolor=self.colors.blue, highlightbackground=self.colors.panel)
-            tile.pack(fill="x", padx=7, pady=(0, 6))
+            tile.pack(fill="x", padx=7, pady=(0, 3))
             tile.grid_columnconfigure(1, weight=1)
             name = self.label(tile, ticker, 11, bold=True, bg=self.colors.ground)
             price = self.label(tile, "—", 11, bold=True, bg=self.colors.ground)
@@ -361,16 +398,15 @@ class Viewer:
             change_label = self.label(metrics, size=9, fg=self.colors.muted, bg=self.colors.ground, padx=4)
             badge = self.label(tile, self.t("status.wait_quote"), 9, fg=self.colors.muted, bg=self.colors.raised, padx=5,
                                justify="left", wraplength=202)
-            name.grid(row=0, column=0, sticky="w", padx=8, pady=(5, 0))
+            name.grid(row=0, column=0, sticky="w", padx=8, pady=(3, 0))
             price.configure(padx=4)
             price.grid(row=0, column=1, sticky="e", padx=(4, 9), pady=(5, 0))
             flip.grid(row=0, column=0, sticky="w", padx=(8, 4))
             change_label.grid(row=0, column=1, sticky="e", padx=(4, 9))
-            badge.grid(row=2, column=0, columnspan=3, sticky="w", padx=8, pady=(2, 5))
+            badge.grid(row=2, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 3))
             if len(self.config["watchlist"]) > 1:
-                remove = tk.Button(tile, text="×", command=lambda symbol=ticker: self.remove_symbol(symbol),
-                                   bg=self.colors.panel, fg=self.colors.muted, bd=0, padx=4, pady=0,
-                                   activebackground=self.colors.hover, font=(self.font, 11), cursor="hand2")
+                remove = ttk.Button(tile, text="×", command=lambda symbol=ticker: self.remove_symbol(symbol),
+                                    style="Remove.TButton", width=2, cursor="hand2")
                 remove.grid(row=0, column=2, sticky="ne", padx=(0, 5), pady=(4, 0))
                 tooltip(remove, self.t("ui.remove", ticker=ticker), self.font, self.colors)
                 remove.bind("<MouseWheel>", self.scroll_watch)
@@ -384,6 +420,7 @@ class Viewer:
         self.paint_tiles()
 
     def wrap_notes(self, width):
+        self.quote_meta.configure(wraplength=max(200, width - self.title.winfo_reqwidth() - 48))
         for widget in (self.summary, self.far, self.tech):
             widget.configure(wraplength=max(400, width - 30))
 
@@ -402,6 +439,9 @@ class Viewer:
         first, last = self.watch_canvas.yview()
         if first <= 0 and last >= 1:
             return
+        if self.window.tk.call("tk", "windowingsystem") == "aqua":
+            self.watch_canvas.yview_scroll(-event.delta, "units")
+            return "break"
         self.watch_wheel_delta += event.delta
         steps = int(self.watch_wheel_delta / 120)
         if steps:
@@ -426,15 +466,19 @@ class Viewer:
             self.set_status("status.config_failed", self.colors.down_text)
 
     def select(self, ticker, refresh_all=False):
+        previous = self.selected
         self.selected = ticker
+        self.tab = "all" if ticker in self.comparing else "front"
         self.config["selected_symbol"] = ticker
         self.persist()
-        self.paint_tiles()
+        self.paint_tiles({previous, ticker})
         self.paint_panel()
         if refresh_all:
             self.request()
-        elif not (self.cards.get(ticker, {}).get("all") or {}).get("put_call"):
+        elif ticker not in self.cards:
             self.request((ticker,))
+        elif self.plan.active or self.plan.pending or ticker in self.comparing:
+            self.request(())
 
     def add_symbol(self):
         try:
@@ -451,12 +495,14 @@ class Viewer:
         self.reveal_watch_tile(self.tiles[ticker][0])
 
     def ask_remove(self, event, ticker):
-        menu = tk.Menu(self.window, tearoff=False, bg=self.colors.raised, fg=self.colors.text)
+        menu = tk.Menu(self.tiles[ticker][0], tearoff=False, bg=self.colors.raised, fg=self.colors.text)
         menu.add_command(label=self.t("ui.remove", ticker=ticker), command=lambda: self.remove_symbol(ticker))
+        menu.bind("<Unmap>", lambda _event: menu.after_idle(menu.destroy))
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
-            menu.grab_release()
+            if menu.winfo_exists():
+                menu.grab_release()
 
     def remove_symbol(self, ticker):
         if len(self.config["watchlist"]) <= 1 or ticker not in self.config["watchlist"]:
@@ -464,7 +510,7 @@ class Viewer:
         self.config["watchlist"].remove(ticker)
         self.cards.pop(ticker, None)
         self.errors.pop(ticker, None)
-        self.images.pop(ticker, None)
+        self.comparing.discard(ticker)
         if self.selected == ticker:
             self.selected = next(iter(self.config["watchlist"]), None)
         self.config["selected_symbol"] = self.selected
@@ -473,8 +519,11 @@ class Viewer:
         self.paint_panel()
         self.request()
 
-    def paint_tiles(self):
-        for ticker, (frame, name, price, flip_label, change_label, badge) in self.tiles.items():
+    def paint_tiles(self, symbols=None):
+        for ticker in self.tiles if symbols is None else symbols:
+            if ticker not in self.tiles:
+                continue
+            frame, name, price, flip_label, change_label, badge = self.tiles[ticker]
             card = self.cards.get(ticker)
             selected = ticker == self.selected
             bg = self.colors.selected if selected else self.colors.card
@@ -489,6 +538,8 @@ class Viewer:
                 flip_label.configure(text=f"Flip  {board.display_price(flip.estimate)}" if flip else "Flip  —")
                 badge_bg = self.colors.up_bg if tint == self.colors.up_text else self.colors.down_bg if tint == self.colors.down_text else self.colors.raised
                 label = self.t("badge.demo", state=self.t(state)) if card["provider"] == "demo" else self.t(state)
+                if ticker in self.errors:
+                    label, tint, badge_bg = self.t("status.stale"), self.colors.gold, self.colors.raised
                 badge.configure(text=label, fg=tint, bg=badge_bg)
             else:
                 price.configure(text="—")
@@ -521,7 +572,6 @@ class Viewer:
                 item.configure(text="")
             self.chart_front.configure(text=self.t("chart.near"))
             self.chart_full.configure(text=self.t("chart.expiries"))
-            self.active_image = None
             self.draw_chart()
             return
         symbol, spot = card["symbol"], card["spot"]
@@ -549,55 +599,91 @@ class Viewer:
         self.summary.configure(text="\n".join(board.trader_summary(card, translate=self.t)))
         far = board.far_walls(whole["levels"], spot, card["near"]) if whole else (None, None)
         distant = [f"{self.t(side)} {board.level_text(point)}"
-                   for side, point in zip(("level.above", "level.below"), far) if point]
+                   for side, point in zip(("level.above", "level.below"), far) if point is not None]
         extra = self.t("level.far", levels=" / ".join(distant)) if distant else ""
-        if self.errors.get(symbol):
-            extra += (" · " if extra else "") + self.t(self.errors[symbol])
-        self.far.configure(text=extra)
+        alerts = [self.t(w) for w in card["warnings"]]
+        if whole and whole["captured"] != card["captured"] and symbol not in self.errors:
+            alerts.append(self.t("chart.stale"))
+        if symbol in self.errors:
+            alerts.append(self.t("status.stale") + " · " + self.t(self.errors[symbol]))
+        if any(p and p["valid"] < p["expected"] for p in (front, whole)):
+            alerts.append(self.t("chart.incomplete"))
+        self.far.configure(text=" · ".join(filter(None, [*alerts, extra])),
+                           fg=self.colors.gold if alerts else self.colors.muted)
+        if alerts or extra:
+            self.far.grid()
+        else:
+            self.far.grid_remove()
         self.chart_front.configure(text=board.scope_title(front, self.t))
         if whole:
             captured = datetime.fromisoformat(whole["captured"]).astimezone(self.zone)
             self.chart_full.configure(text=f"{board.scope_title(whole, self.t)} · {captured:%H:%M}")
         else:
-            self.chart_full.configure(text=self.t("chart.pending"))
+            self.chart_full.configure(text=self.t("status.unavailable" if symbol in self.errors else "chart.pending"))
         coverage = self.t("chart.left", valid=f"{front['valid']:,}", expected=f"{front['expected']:,}")
         if whole:
             coverage += " · " + self.t("chart.right", valid=f"{whole['valid']:,}", expected=f"{whole['expected']:,}")
         source = self.t("chart.model") if card["provider"] == "yahoo" and has_levels else self.t(card["source"])
         info = [source, self.t("chart.legend"), self.t("chart.units"), self.t("chart.coverage", coverage=coverage)]
-        info.extend(self.t(warning) for warning in card["warnings"])
+        info.extend(alerts)
         self.tech.configure(text=" ".join(info))
 
-        key = (card["captured"], whole["captured"] if whole else None, card["provider"])
-        cached = self.images.get(symbol)
-        self.active_image = cached[1] if cached and cached[0] == key else None
-        if self.active_image is None and (front["levels"] or (whole and whole["levels"])):
-            try:
-                self.active_image = board.dashboard_chart(card, self.colors)
-                self.images[symbol] = key, self.active_image
-            except (ValueError, OSError, ImportError, RuntimeError):
-                logging.exception("Dashboard rendering failed")
         self.draw_chart()
 
+    def toggle_details(self):
+        self.details = not self.details
+        if self.details:
+            self.tech.grid()
+        else:
+            self.tech.grid_remove()
+
+    def toggle_comparison(self):
+        if not self.selected:
+            return
+        if self.selected in self.comparing:
+            self.comparing.remove(self.selected)
+            self.tab = "front"
+            card = self.cards.get(self.selected)
+            if card:
+                card["all"] = None
+        else:
+            self.comparing.add(self.selected)
+            self.tab = "all"
+        self.paint_panel()
+        self.request(())
+
+    def show_tab(self, scope):
+        if self.selected in self.comparing and self.chart.winfo_width() < 900:
+            self.tab = scope
+            self.draw_chart()
+
     def resize(self, _event):
-        if self.resize_job is not None:
-            self.window.after_cancel(self.resize_job)
-        self.resize_job = self.window.after(100, self.draw_chart)
+        if self.resize_job is None:
+            self.resize_job = self.window.after(16, self.draw_chart)
 
     def draw_chart(self):
         if self.resize_job is not None:
             self.window.after_cancel(self.resize_job)
             self.resize_job = None
-        if self.active_image is None:
-            self.image_ref = None
-            self.chart.configure(image="", text=self.t("status.wait_chart"))
-            return
-        from PIL import Image, ImageTk
-        preview = self.active_image.copy()
-        preview.thumbnail((max(80, self.chart.winfo_width() - 4),
-                           max(80, self.chart.winfo_height() - 6)), Image.Resampling.LANCZOS)
-        self.image_ref = ImageTk.PhotoImage(preview, master=self.window)
-        self.chart.configure(image=self.image_ref, text="")
+        card = self.cards.get(self.selected)
+        compare = self.selected in self.comparing
+        split = compare and self.chart.winfo_width() >= 900
+        scopes = ("front", "all") if split else (self.tab if compare else "front",)
+        self.compare_button.configure(text="×" if compare else self.t("chart.compare"), width=2 if compare else 0,
+                                      state="normal" if self.selected else "disabled")
+        if compare:
+            self.chart_front.grid_configure(columnspan=1)
+            self.chart_full.grid(row=0, column=1, sticky="ew")
+        else:
+            self.chart_full.grid_remove()
+            self.chart_front.grid_configure(columnspan=2)
+        for scope, widget in (("front", self.chart_front), ("all", self.chart_full)):
+            active = compare and not split and scope == self.tab
+            widget.configure(style="Active.TButton" if active else "Chart.TButton",
+                             takefocus=compare and not split,
+                             cursor="hand2" if compare and not split else "arrow")
+        empty = "status.unavailable" if self.selected in self.errors or (card and not card["front"]["levels"]) else "status.wait_chart"
+        self.chart.show(card, scopes, self.t(empty))
 
     def set_status(self, text, color):
         self.last_status = (text, color)
@@ -622,7 +708,6 @@ class Viewer:
         message, color = self.last_status
         role = next((name for name in ("up_text", "down_text", "gold") if getattr(old, name) == color), "muted")
         self.last_status = message, getattr(self.colors, role)
-        self.images.clear()
         self.rebuild_appearance()
 
     def rebuild_appearance(self):
@@ -645,7 +730,7 @@ class Viewer:
         self.paint_sentiment()
         self.updates.render_dialog()
         self.diagnostics.render_dialog()
-        if self.sentiment_popup and self.sentiment_popup.winfo_exists():
+        if self.sentiment_popup and self.sentiment_popup.winfo_exists() and self.sentiment_body:
             self.sentiment_popup.title(self.t("cnn.title"))
             self.sentiment_popup.configure(bg=self.colors.panel)
             self.sentiment_body.configure(bg=self.colors.panel)
@@ -662,7 +747,9 @@ class Viewer:
         self.config["provider"] = provider
         self.cards.clear()
         self.errors.clear()
-        self.images.clear()
+        self.plan.reset()
+        self.next_expiry = None
+        self.crowding.prune()
         self.persist()
         self.paint_tiles()
         self.paint_panel()
@@ -707,11 +794,42 @@ class Viewer:
     def request(self, symbols=None, *, manual=False):
         if self.updates.installing or self.updates.installed:
             return
+        watchlist = self.config["watchlist"]
+        card = self.cards.get(self.selected)
+        compare = self.selected in self.comparing
+        if compare and symbols == () and card and card["all"]:
+            # Switching back to a fresh comparison is a cache hit. A newer near
+            # quote, a previous failure or an expired refresh interval needs work.
+            age = (datetime.now(NY) - datetime.fromisoformat(card["all"]["captured"])).total_seconds()
+            compare = (card["all"]["captured"] != card["captured"] or self.selected in self.errors
+                       or self.selected in self.plan.pending or age >= self.config["refresh_seconds"])
+        self.plan.schedule(watchlist, self.selected, watchlist if symbols is None else symbols, compare, manual)
+        self.dispatch()
+        if self.tick_job is not None and self.plan.active and not self.tick_fast:
+            self.tick_fast = True
+            self.window.after_cancel(self.tick_job)
+            self.tick_job = self.window.after(16, self.tick)
+
+    def dispatch(self):
+        if self.updates.installing or self.updates.installed:
+            return
+        if self.plan.active:
+            return
         options = self.config | {"_runtime_data_dir": self.settings.data_dir}
-        self.generation = self.worker.submit(self.provider, options,
-                                             symbols if symbols is not None else self.config["watchlist"],
-                                             self.selected, manual=manual)
-        self.set_status("status.waiting" if self.selected else "status.watch_empty", self.colors.gold)
+        job = self.plan.take(self.provider, options, self.selected)
+        if job:
+            self.set_status(message("status.fetching", ticker=job.symbol), self.colors.gold)
+            self.worker.requests.put(job)
+        elif self.selected in self.errors:
+            self.set_status(self.errors[self.selected], self.colors.down_text)
+        elif not self.selected:
+            self.set_status("status.watch_empty", self.colors.gold)
+        elif self.errors:
+            self.set_status("status.partial", self.colors.gold)
+        elif self.provider == "demo" or not self.config["yahoo"]["allow_network"]:
+            self.set_status("provider.demo" if self.provider == "yahoo" else "status.offline", self.colors.gold)
+        else:
+            self.set_status("status.ready", self.colors.up_text)
 
     def refresh(self):
         if self.selected:
@@ -720,14 +838,22 @@ class Viewer:
     def toggle(self):
         self.config["auto_refresh"] = not self.config["auto_refresh"]
         self.auto_text.set(self.t("ui.pause" if self.config["auto_refresh"] else "ui.resume"))
+        self.more_menu.entryconfigure(self.auto_index, label=self.auto_text.get())
         self.persist()
         if self.config["auto_refresh"]:
             self.request()
 
     def auto_poll(self):
-        if self.config["auto_refresh"] and self.generation is None and self.config["watchlist"]:
+        if self.config["auto_refresh"] and self.plan.active is None and self.config["watchlist"]:
             self.request()
         self.auto_job = self.window.after(int(self.config["refresh_seconds"] * 1000), self.auto_poll)
+
+    def export_font(self):
+        # Tk's private macOS system font name cannot be resolved by Matplotlib.
+        if self.window.tk.call("tk", "windowingsystem") == "aqua":
+            return {"zh-CN": "PingFang SC", "zh-TW": "PingFang TC", "ja": "Hiragino Sans",
+                    "ko": "Apple SD Gothic Neo"}.get(self.t.language, "Helvetica Neue")
+        return self.font
 
     def export_board(self):
         card = self.cards.get(self.selected)
@@ -738,6 +864,14 @@ class Viewer:
                                            defaultextension=".png", filetypes=[("PNG", "*.png")])
         if not path:
             return
+        card = self.cards.get(self.selected)
+        if not card:
+            return
+        headings = [self.chart_front.cget("text")]
+        if self.selected in self.comparing and card["all"]:
+            headings.append(self.chart_full.cget("text"))
+        else:
+            card = {**card, "all": None}
         labels = ("level.flip", "level.positive", "level.negative")
         metrics = [(self.t(label), top.cget("text"), sub.cget("text"))
                    for label, (top, sub) in zip(labels, self.key_tiles)]
@@ -745,11 +879,11 @@ class Viewer:
         try:
             save_board(path, self.colors, board.dashboard_chart(card, self.colors, dpi=250),
                        title=self.title.cget("text"), meta=self.quote_meta.cget("text"), metrics=metrics,
-                       headings=(self.chart_front.cget("text"), self.chart_full.cget("text")),
+                       headings=headings,
                        summary=self.summary.cget("text"), footer=self.tech.cget("text"),
                        watchlist_title=self.t("ui.watchlist"), watchlist=watchlist,
                        sentiment=f"{self.t('cnn.card_title')}  {self.sentiment_text.cget('text')}",
-                       font_family=self.font)
+                       font_family=self.export_font())
         except (OSError, RuntimeError, ValueError):
             logging.exception("Dashboard export failed")
             self.set_status("status.export_failed", self.colors.down_text)
@@ -776,47 +910,48 @@ class Viewer:
         self.copy_job = None
         self.copy_button.configure(text=self.t("ui.copy"))
 
-    def tick(self):
-        refresh_tiles, refresh_panel = False, False
-        while True:
-            try:
-                generation, event, payload = self.worker.messages.get_nowait()
-            except Empty:
-                break
-            if generation != self.generation:
+    def expire_comparisons(self, now: datetime):
+        """Discard closed aggregates even while automatic refresh is paused."""
+        self.next_expiry = None
+        for symbol, card in self.cards.items():
+            whole = card["all"]
+            if not whole:
                 continue
-            if event == "card":
-                symbol = payload["symbol"]
-                if symbol in self.tiles:
-                    self.cards[symbol] = payload
+            if whole["expires_at"] <= now:
+                card["all"] = None
+                self.errors.setdefault(symbol, "chart.expired")
+                self.paint_tiles((symbol,))
+                if self.selected == symbol:
+                    self.paint_panel()
+            elif self.next_expiry is None or whole["expires_at"] < self.next_expiry:
+                self.next_expiry = whole["expires_at"]
+
+    def tick(self):
+        self.tick_job = None
+        try:
+            result = self.worker.messages.get_nowait()
+        except Empty:
+            pass
+        else:
+            symbol = result.request.symbol
+            if self.plan.finish(result) and symbol in self.tiles:
+                if result.card:
+                    card = result.card
+                    if result.request.coverage == "near" and symbol in self.comparing:
+                        card["all"] = board.previous_aggregate(card, self.cards.get(symbol))
+                    whole = card["all"]
+                    if whole and (self.next_expiry is None or whole["expires_at"] < self.next_expiry):
+                        self.next_expiry = whole["expires_at"]
+                    self.cards[symbol] = card
                     self.errors.pop(symbol, None)
-                    refresh_tiles = True
-                    refresh_panel |= symbol == self.selected
-            elif event == "symbol_error":
-                symbol, message = payload
-                self.errors[symbol] = message
-                refresh_tiles = True
-                refresh_panel |= symbol == self.selected
-            elif event == "done":
-                self.generation = None
-            elif event == "ready":
-                if self.selected in self.errors:
-                    self.set_status(self.errors[self.selected], self.colors.down_text)
-                else:
-                    self.set_status(payload, self.colors.up_text)
-            elif event == "error":
-                self.set_status(payload, self.colors.down_text)
-                if self.selected:
-                    self.errors[self.selected] = payload
-                    refresh_panel = True
-            elif event == "demo":
-                self.set_status("provider.demo", self.colors.gold)
-            elif event == "loading":
-                self.set_status(payload, self.colors.gold)
-        if refresh_tiles:
-            self.paint_tiles()
-        if refresh_panel:
-            self.paint_panel()
+                elif result.error:
+                    self.errors[symbol] = result.error
+                self.paint_tiles((symbol,))
+                if symbol == self.selected:
+                    self.paint_panel()
+            self.dispatch()
+        if self.next_expiry and (now := datetime.now(NY)) >= self.next_expiry:
+            self.expire_comparisons(now)
         if self.sentiment_feed:
             changed = False
             while True:
@@ -832,7 +967,8 @@ class Viewer:
         self.crowding.tick()
         self.updates.tick()
         self.diagnostics.tick()
-        self.window.after(250, self.tick)
+        self.tick_fast = self.plan.active is not None
+        self.tick_job = self.window.after(16 if self.tick_fast else 250, self.tick)
 
     def paint_sentiment(self):
         value = self.sentiment_value
@@ -871,6 +1007,8 @@ class Viewer:
 
     def draw_sentiment_detail(self):
         body, value = self.sentiment_body, self.sentiment_value
+        if body is None:
+            return
         for widget in body.winfo_children():
             widget.destroy()
         self.label(body, self.t("cnn.title"), 14, bold=True).pack(fill="x", pady=(0, 5))
@@ -913,6 +1051,10 @@ class Viewer:
         if self.updates.installing:
             self.updates.open_dialog()
             return
+        self.plan.reset()
+        for job in (self.tick_job, self.resize_job, self.copy_job, self.auto_job):
+            if job is not None:
+                self.window.after_cancel(job)
         self.worker.close()
         self.crowding.feed.close()
         if self.sentiment_feed:

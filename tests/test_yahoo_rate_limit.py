@@ -32,22 +32,19 @@ class YahooRateLimitTests(TestCase):
     def test_manual_refresh_reaches_live_provider_and_auto_does_not_reset(self):
         settings = Settings().values
         source = DemoProvider()
-        worker = QuoteWorker()
-        try:
-            worker.latest_generation = 1
-            with patch.object(source, "clear_rate_limit") as reset:
-                worker.refresh(Refresh(1, "demo", settings, ("SPY",), "SPY"), source, {})
-                reset.assert_not_called()
-                worker.refresh(Refresh(1, "demo", settings, ("SPY",), "SPY", manual=True), source, {})
-                reset.assert_called_once_with()
-        finally:
-            worker.close()
+        with patch.object(source, "clear_rate_limit") as reset:
+            QuoteWorker.refresh(Refresh("demo", settings, "SPY", "near"), source)
+            reset.assert_not_called()
+            QuoteWorker.refresh(Refresh("demo", settings, "SPY", "near", manual=True), source)
+            reset.assert_called_once_with()
 
     def test_http_status_without_rate_limit_text_is_recognized(self):
         settings = Settings().values
         provider = YahooProvider(settings["yahoo"], settings["analysis"], ticker_factory=Mock())
-        failure = RuntimeError("temporary failure")
-        failure.response = SimpleNamespace(status_code=429)
+        class ResponseError(RuntimeError):
+            response = SimpleNamespace(status_code=429)
+
+        failure = ResponseError("temporary failure")
         with patch("gex.providers.yahoo.monotonic", return_value=100), self.assertRaises(ProviderUnavailable):
             provider._request(Mock(side_effect=failure))
         self.assertEqual(provider.rate_limited_until, 160)

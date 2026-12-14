@@ -255,6 +255,7 @@ class UpdateTests(TestCase):
                     received = panel.events.get(timeout=3)
                     panel.events.put(received)
                     panel.tick()
+                assert panel.dialog is not None
                 self.assertTrue(panel.dialog.winfo_exists())
                 self.assertIn(future, panel.button.cget("text"))
                 with patch("gex.update_view.install_release",

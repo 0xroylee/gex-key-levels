@@ -168,11 +168,10 @@ def fetch_yahoo(symbol):
         certificate = where()
         if certificate.isascii() or "(77)" not in str(error):
             raise
-        from curl_cffi.requests import Session
-        from .providers.yahoo import _ascii_certificate
+        from .providers.yahoo import _ascii_certificate, certificate_session
 
         _, ascii_copy = _ascii_certificate(certificate)
-        transport._set_session(Session(impersonate="chrome", verify=str(ascii_copy)))
+        transport._set_session(certificate_session(ascii_copy))
         payload = transport.get_raw_json(YAHOO + symbol, params=params, timeout=TIMEOUT)
     return parse_yahoo_statistics(payload)
 
@@ -232,6 +231,13 @@ class CrowdingFeed:
         self.threads = {}
         self.last = {}
         self.closed = False
+        self.allowed = None
+
+    def retain(self, active):
+        with self.condition:
+            self.allowed = active
+            self.last = {pair: stamp for pair, stamp in self.last.items() if pair in active}
+            self.pending = {src: key for src, key in self.pending.items() if (src, key) in active}
 
     def request(self, symbol):
         keys = source_keys(symbol)
@@ -267,6 +273,8 @@ class CrowdingFeed:
             reading = cached_fetch(path, TTLS[source], lambda: self.fetchers[source](key), on_stale=publish)
             with self.condition:
                 self.active.pop(source)
+                if self.allowed is not None and (source, key) not in self.allowed:
+                    continue
                 self.last[source, key] = time()
                 if self.closed:
                     return

@@ -1,10 +1,13 @@
 """GEX board projection, charts and broadcast text."""
 
+from dataclasses import dataclass
+from datetime import datetime, time, timedelta
 from io import BytesIO
+from typing import TypedDict
 import math
 
 from . import model as g
-from .i18n import Translator
+from .i18n import Message, Translator
 from .providers import PROVIDER_LABELS
 
 from .theme import DARK
@@ -16,30 +19,67 @@ MUTED = "#a6acb4"
 PANEL = "#15171a"
 
 
-def board_data(snapshot, analysis, full=False, previous=None):
+class Aggregate(g.Scope):
+    captured: str
+    expires_at: datetime
+    loaded: int
+    total: int
+
+
+class BoardCard(TypedDict):
+    symbol: str
+    spot: float
+    kind: str
+    change_pct: float | None
+    provider: str
+    source: str
+    session: str
+    captured: str
+    quote_at: str | None
+    front: g.Scope
+    all: Aggregate | None
+    view: float
+    near: float
+    warnings: tuple[Message, ...]
+
+
+def previous_aggregate(card: BoardCard, previous: BoardCard | None) -> Aggregate | None:
+    if (previous and card["front"]["expiry"] is not None
+            and previous["front"]["expiry"] == card["front"]["expiry"]
+            and all(card[key] == previous[key] for key in ("session", "provider", "symbol"))):
+        return previous["all"]
+    return None
+
+
+def board_data(snapshot: g.ChainSnapshot, analysis: dict, full=False, previous=None) -> BoardCard:
     day = snapshot.captured.astimezone(g.NY).date()
     expiry = snapshot.expirations[0] if snapshot.expirations else None
     if expiry is None:
-        front = {"title_key": "chart.near", "expiry": None, "levels": [], "valid": 0, "expected": 0,
+        front: g.Scope = {"title_key": "chart.near", "expiry": None, "levels": [], "valid": 0, "expected": 0,
                  "put_call": {"oi": None, "volume": None}}
     else:
         title = "chart.0dte" if expiry == day else "chart.nearest"
         front = g.scope(snapshot, title, expiry)
     if full:
         label = "chart.all" if snapshot.loaded == snapshot.expirations else "chart.loaded"
-        whole = g.scope(snapshot, label) | {"captured": snapshot.captured.isoformat(),
-                                          "loaded": len(snapshot.loaded), "total": len(snapshot.expirations)}
+        midnight = datetime.combine(day + timedelta(days=1), time(), g.NY)
+        whole: Aggregate | None = {
+            **g.scope(snapshot, label), "captured": snapshot.captured.isoformat(),
+            "expires_at": min(g.expiry_close(expiry), midnight) if expiry else midnight,
+            "loaded": len(snapshot.loaded), "total": len(snapshot.expirations),
+        }
     else:
-        same_provider = previous and previous["provider"] == snapshot.provider
-        same_day = same_provider and previous["session"] == day.isoformat()
-        whole = previous.get("all") if same_day else None
-    return {"symbol": snapshot.symbol, "spot": snapshot.spot, "kind": snapshot.quote_label,
+        whole = None
+    card: BoardCard = {"symbol": snapshot.symbol, "spot": snapshot.spot, "kind": snapshot.quote_label,
             "change_pct": snapshot.change_pct,
             "provider": snapshot.provider, "source": PROVIDER_LABELS.get(snapshot.provider, snapshot.provider),
             "session": day.isoformat(), "captured": snapshot.captured.isoformat(),
             "quote_at": snapshot.quote_at.isoformat() if snapshot.quote_at else None,
             "front": front, "all": whole, "view": analysis["view_pct"] / 100,
             "near": analysis["near_pct"] / 100, "warnings": snapshot.warnings}
+    if not full and previous:
+        card["all"] = previous_aggregate(card, previous)
+    return card
 
 
 def near_levels(levels, spot, near):
@@ -202,6 +242,46 @@ def label_heights(points, low, high, reference_lines):
             yield point, y
 
 
+@dataclass(frozen=True, slots=True)
+class ChartGeometry:
+    low: float
+    high: float
+    xmin: float
+    xmax: float
+    spot: float
+    flip: float | None
+    bars: list[tuple[float, float, float]]
+    labels: list[tuple[tuple[float, float], float]]
+
+
+def chart_geometry(card: BoardCard, panel: g.Scope) -> ChartGeometry:
+    """Shared data coordinates for native drawing and high-resolution export."""
+    low, high = axis_bounds(card)
+    spot = card["spot"]
+    visible = [(k, v) for k, v in panel["levels"] if low <= k <= high and abs(v) > g.ZERO]
+    bars = []
+    for i, (strike, value) in enumerate(visible):
+        height = (high - low) * .014
+        for j in (i - 1, i + 1):
+            if 0 <= j < len(visible):
+                height = min(height, abs(strike - visible[j][0]) * .72)
+        bars.append((strike, value, height))
+    values = [0.0] + [v for _, v in visible]
+    vmin, vmax = min(values), max(values)
+    padding = (vmax - vmin or 1) * .60
+    crossing = g.flip_nearby(dict(panel["levels"]), spot)
+    flip = crossing.estimate if crossing and low <= crossing.estimate <= high else None
+    references = [spot] if flip is None else [spot, flip]
+    labels = []
+    for sign, points in zip((1, -1), near_levels(panel["levels"], spot, card["near"])):
+        peak = max((pair for pair in visible if sign * pair[1] > 0),
+                   key=lambda pair: abs(pair[1]), default=None)
+        if peak and peak not in points:
+            points = [*points, peak]
+        labels.extend(label_heights(points, low, high, references))
+    return ChartGeometry(low, high, vmin - padding, vmax + padding, spot, flip, bars, labels)
+
+
 def dashboard_chart(card, colors=DARK, dpi=145):
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -210,12 +290,14 @@ def dashboard_chart(card, colors=DARK, dpi=145):
 
     fig = Figure(figsize=(11.2, 4.05), dpi=dpi, facecolor=colors.panel)
     FigureCanvasAgg(fig)
-    left, right = fig.subplots(1, 2, sharey=True)
-    low, high = axis_bounds(card)
-    spot = card["spot"]
-    for ax, panel in zip((left, right), (card["front"], card.get("all"))):
+    panels = [card["front"]]
+    if card.get("all"):
+        panels.append(card["all"])
+    axes = fig.subplots(1, len(panels), sharey=True, squeeze=False)[0]
+    for ax, panel in zip(axes, panels):
+        plot = chart_geometry(card, panel)
         ax.set_facecolor(colors.panel)
-        ax.set_ylim(low, high)
+        ax.set_ylim(plot.low, plot.high)
         ax.axvline(0, color=colors.border, linewidth=.75)
         ax.yaxis.set_major_locator(MaxNLocator(7))
         ax.yaxis.set_major_formatter(FuncFormatter(lambda x, _: display_level(x)))
@@ -225,37 +307,23 @@ def dashboard_chart(card, colors=DARK, dpi=145):
         ax.grid(axis="x", color=colors.grid, alpha=.9, linewidth=.75, zorder=0)
         for spine in ax.spines.values():
             spine.set_visible(False)
-        ax.axhline(spot, color=colors.blue, linestyle="--", linewidth=1.0, zorder=4)
+        ax.axhline(plot.spot, color=colors.blue, linestyle="--", linewidth=1.0, zorder=4)
         if not panel or not panel["levels"]:
             ax.set_xticks([])
             ax.set_axisbelow(True)
             continue
-        visible = [(k, v) for k, v in panel["levels"] if low <= k <= high and abs(v) > g.ZERO]
-        if visible:
-            xs, vals = zip(*visible)
-            bar_height = (high - low) * .014
-            heights = [min([bar_height, *[abs(x - xs[j]) * .72 for j in (i - 1, i + 1)
-                                           if 0 <= j < len(xs)]]) for i, x in enumerate(xs)]
+        if plot.bars:
+            xs, vals, heights = zip(*plot.bars)
             ax.barh(xs, vals, height=heights, color=[colors.up if v > 0 else colors.down for v in vals], zorder=2)
-            vmin, vmax = min(0, *vals), max(0, *vals)
-            width = vmax - vmin or 1
-            ax.set_xlim(vmin - width * .60, vmax + width * .60)
-        flip = g.flip_nearby(dict(panel["levels"]), spot)
-        reference_lines = [spot]
-        if flip and low <= flip.estimate <= high:
-            reference_lines.append(flip.estimate)
-            ax.axhline(flip.estimate, color=colors.gold, linestyle=":", linewidth=1.2, zorder=4)
-        for sign, points in zip((1, -1), near_levels(panel["levels"], spot, card["near"])):
-            peak = max((pair for pair in visible if sign * pair[1] > 0),
-                       key=lambda pair: abs(pair[1]), default=None)
-            if peak and peak not in points:
-                points = [*points, peak]
-            for (strike, value), y in label_heights(points, low, high, reference_lines):
-                ax.annotate(level_text((strike, value)), (value, strike), xytext=(value, y),
-                            textcoords="data", ha="left" if sign > 0 else "right", va="center",
-                            color=colors.up_text if sign > 0 else colors.down_text, fontsize=9, zorder=5,
-                            bbox={"facecolor": colors.label_bg, "alpha": .85, "edgecolor": "none", "pad": 1.8},
-                            arrowprops={"arrowstyle": "-", "color": colors.muted, "lw": .55, "shrinkA": 0})
+            ax.set_xlim(plot.xmin, plot.xmax)
+        if plot.flip is not None:
+            ax.axhline(plot.flip, color=colors.gold, linestyle=":", linewidth=1.2, zorder=4)
+        for (strike, value), y in plot.labels:
+            ax.annotate(level_text((strike, value)), (value, strike), xytext=(value, y),
+                        textcoords="data", ha="left" if value > 0 else "right", va="center",
+                        color=colors.up_text if value > 0 else colors.down_text, fontsize=9, zorder=5,
+                        bbox={"facecolor": colors.label_bg, "alpha": .85, "edgecolor": "none", "pad": 1.8},
+                        arrowprops={"arrowstyle": "-", "color": colors.muted, "lw": .55, "shrinkA": 0})
     fig.subplots_adjust(left=.092, right=.987, bottom=.09, top=.975, wspace=.23)
     memory = BytesIO()
     fig.savefig(memory, format="png", facecolor=colors.panel)

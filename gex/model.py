@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from functools import lru_cache
 from zoneinfo import ZoneInfo
+from typing import TypedDict
 import math
 
 from .i18n import LocalizedError, Message
@@ -75,7 +76,7 @@ def black_scholes_gamma(spot, strike, sigma, years, rate, yield_rate=0.0):
     return math.exp(-yield_rate * years) * density / (spot * scale)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class OptionContract:
     expiry: date
     strike: float
@@ -120,7 +121,7 @@ class ChainSnapshot:
             value = number(raw)
             if value is not None and value >= 0 and value.is_integer():
                 totals[index] = (totals[index] or 0) + int(value)
-        self.activity[key] = tuple(totals)
+        self.activity[key] = (totals[0], totals[1])
 
 
 def put_call_activity(snapshot, expiry=None):
@@ -170,7 +171,16 @@ def flip_nearby(levels, spot):
     return min(crossings, key=lambda crossing: abs(crossing.estimate - spot), default=None)
 
 
-def scope(snapshot, title_key, expiry=None):
+class Scope(TypedDict):
+    title_key: str
+    expiry: date | None
+    levels: list[tuple[float, float]]
+    valid: int
+    expected: int
+    put_call: dict[str, float | None]
+
+
+def scope(snapshot: ChainSnapshot, title_key: str, expiry: date | None = None) -> Scope:
     values = defaultdict(list)
     count = 0
     spot_factor = snapshot.spot ** 2 * .01 / 1e6

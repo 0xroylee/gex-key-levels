@@ -2,6 +2,12 @@
 
 中文 · [English](#english)
 
+**原始项目 / Source & reference** · [3YI29/gex-key-levels](https://github.com/3YI29/gex-key-levels) · [v1.2.1 · 723d558](https://github.com/3YI29/gex-key-levels/commit/723d55848c9994b80befe4567cf4db6dc4002b06) · [MIT](LICENSE)
+
+本仓库是基于 3YI29 及原项目贡献者工作的独立分支。主要改动包括 Tk Canvas 图表、按需加载到期日汇总、刷新队列优化和 `ty` 类型检查。[性能测试结果](benchmarks/README.md)
+
+This independent fork builds on the work of 3YI29 and the original GEX Key Levels contributors. It adds native Tk Canvas charts, on-demand expiry comparisons, a revised refresh queue and `ty` checks. [View the benchmarks](benchmarks/README.md).
+
 基于 Yahoo Finance 和本地 Black-Scholes 计算的桌面看板。查看期权未平仓量对应的正负 Gamma 集中位、Gamma Flip 和邻近行权价。支持六种语言、浅色与深色主题、CNN 情绪指标和 2800 像素宽 PNG 导出。
 
 ## 三步启动
@@ -10,11 +16,13 @@
 
 1. 创建虚拟环境。运行 `python -m venv .venv`。
 2. 激活并安装依赖。在 Windows 命令提示符运行 `.venv\Scripts\activate.bat`，在 macOS 或 Linux 运行 `source .venv/bin/activate`，再运行 `python -m pip install -r requirements.txt`。
-3. 运行 `python -m gex`。使用 `python -m gex --provider demo` 可离线查看带标记的模拟行情。加 `--no-cnn` 可关闭情绪请求。
+3. 运行 `python -m gex`。使用 `python -m gex --provider demo --no-cnn` 可关闭情绪请求并离线查看带标记的模拟行情。
 
 ## 应用内更新
 
-顶部「检查更新」会在后台查询 GitHub，并按系统和架构匹配下载包。可查看发布说明、下载更新或跳过当前版本。Windows 解压版和已安装的 Mac `.app` 会在验证 SHA-256 与 ZIP 后替换程序文件并保留上一版备份。更新完成后关闭并重启看板。用户配置和缓存保留。无法自动写入时会打开已验证下载的目录，供手动安装。
+**分支提示** · 应用内更新仍指向原项目。安装原项目的更新可能覆盖本分支的改动。若要保留本分支的功能，请从 [0xroylee/gex-key-levels](https://github.com/0xroylee/gex-key-levels) 获取更新。
+
+右上角「•••」菜单中的「检查更新」会在后台查询 GitHub，并按系统和架构匹配下载包。可查看发布说明、下载更新或跳过当前版本。Windows 解压版和已安装的 Mac `.app` 会在验证 SHA-256 与 ZIP 后替换程序文件并保留上一版备份。更新完成后关闭并重启看板。用户配置和缓存保留。无法自动写入时会打开已验证下载的目录，供手动安装。
 
 手动点「刷新选中」可清除 Yahoo 的本地 60 秒限流等待，正常请求间隔继续生效。
 
@@ -25,13 +33,17 @@
 | 蓝色虚线 | 当前现价或已标注的盘外估算价 |
 | 琥珀色点线 | 最近的负转正 Gamma Flip 估算 |
 | 绿柱 / 红柱 | 该行权价的正 / 负净 Gamma 敞口估算 |
-| 左图 / 右图 | 0DTE 或最近可用到期日 / 已加载到期日汇总 |
+| 近端 / 汇总 | 0DTE 或最近可用到期日 / 已加载到期日汇总 |
 
-默认标的为 SPY、QQQ、SPX、NDX、SMH、MU、NVDA。输入代码后按回车或点击「+ 添加」。点击卡片的「×」移除标的，至少保留一只。配置保存在 `~/.gex_key_levels/config.json`。顶部「导出图片」保存当前主题、选中标的两张图和看板摘要。
+启动时只加载近端。点击「对比到期日 +」加载汇总，宽屏并排显示，窄屏点击标题切换。每只标的的对比状态在本次运行期间保留，只有选中时才会刷新汇总。点击「×」关闭对比，点击「ⓘ」查看计算方法与数据覆盖范围。
+
+用 ↑ / ↓ 切换标的。按 ⌘（Windows 用 Ctrl）搭配 K、R、C、E 可分别聚焦输入框、刷新、复制和导出。右上角「•••」可切换语言、主题、数据源和播报格式，暂停自动刷新或打开网络诊断。
+
+默认标的为 SPY、QQQ、SPX、NDX、SMH、MU、NVDA。输入代码后按回车或点击「+ 添加」。点击卡片的「×」移除标的，至少保留一只。配置保存在 `~/.gex_key_levels/config.json`。顶部「导出图片」保存当前主题、选中标的已加载的图表和看板摘要，不会请求更多到期日。
 
 ## 数据口径
 
-Yahoo Finance 的期权链提供隐含波动率和未平仓量。缺少 Gamma 时，程序用 Black-Scholes 模型估算。每个行权价的净敞口按看涨减看跌、合约乘数和标的价格平方计算，单位为标的变动 1% 对应的百万美元。右图加载范围受配置和服务可用性影响。
+Yahoo Finance 的期权链提供隐含波动率和未平仓量。缺少 Gamma 时，程序用 Black-Scholes 模型估算。每个行权价的净敞口按看涨减看跌、合约乘数和标的价格平方计算，单位为标的变动 1% 对应的百万美元。汇总加载范围受配置和服务可用性影响。
 
 SPX 与 NDX 盘外分别参考 ES=F 与 NQ=F。以最近现货收盘为锚，乘以同一期货合约的最新价与对应收盘时参考价之比。Yahoo 期货可能延时。期货报价或收盘锚不可用时显示可核实的现货收盘价或数据状态。Yahoo 未提供可用指数期权链时，指数卡片只显示价格，GEX 留空。Yahoo 限流或单只标的无期权数据时，应用显示提示并保留已取得的行情。CNN 情绪值为独立数据。
 
@@ -61,7 +73,9 @@ Python 3.11 or later with Tcl/Tk is required. On Windows, double-click `start.ba
 
 ### In-app updates
 
-**Check for updates** queries GitHub in the background and matches the package to your platform. The updater verifies the SHA-256 and ZIP integrity before updating an extracted Windows release or installed Mac app, then retains a backup and prompts for a restart. Local preferences and caches are preserved. If the install directory cannot be updated, the app opens the verified download folder for manual installation.
+**Fork notice** · The in-app updater still checks the original project. Installing an upstream release can replace this fork's changes. To keep these features, update from [0xroylee/gex-key-levels](https://github.com/0xroylee/gex-key-levels).
+
+**••• → Check for updates** queries GitHub in the background and matches the package to your platform. The updater verifies the SHA-256 and ZIP integrity before updating an extracted Windows release or installed Mac app, then retains a backup and prompts for a restart. Local preferences and caches are preserved. If the install directory cannot be updated, the app opens the verified download folder for manual installation.
 
 **Refresh selected** clears Yahoo's local 60-second rate-limit cooldown while preserving request pacing.
 
@@ -72,13 +86,17 @@ Python 3.11 or later with Tcl/Tk is required. On Windows, double-click `start.ba
 | Blue dashed line | Reference price, including the labeled off-hours estimate |
 | Amber dotted line | Nearest estimated negative-to-positive Gamma Flip |
 | Green / red bars | Positive / negative net gamma estimate per strike |
-| Left / right panel | 0DTE or nearest available expiry / aggregate of loaded expiries |
+| Near / aggregate | 0DTE or nearest available expiry / aggregate of loaded expiries |
 
-The default watchlist is SPY, QQQ, SPX, NDX, SMH, MU, and NVDA. Type a ticker and press Enter or select **+ Add**. Select **×** to remove a ticker while keeping at least one. Preferences live in `~/.gex_key_levels/config.json`. **Export PNG** saves the selected symbol, current theme, charts, and dashboard context.
+Startup loads the nearest expiry for each ticker, beginning with your selection. **Compare expiries +** loads the aggregate for that ticker. With at least 900 points of chart space, both charts appear side by side. In smaller windows, use the two chart headings as tabs. Comparison stays open per ticker for the session and refreshes only while selected. Select **×** beside the headings to close it or **ⓘ** to see methodology and coverage.
+
+Use ↑ and ↓ to change tickers. Press Command on Mac or Ctrl on Windows with K to focus the ticker entry, R to refresh, C to copy the briefing or E to export. Open **•••** for language, theme, data source, briefing format, automatic refresh and diagnostics.
+
+The default watchlist is SPY, QQQ, SPX, NDX, SMH, MU, and NVDA. Type a ticker and press Enter or select **+ Add**. Select **×** to remove a ticker while keeping at least one. Preferences live in `~/.gex_key_levels/config.json`. **Export PNG** saves the selected symbol, current theme, loaded charts, and dashboard context without fetching more expiries.
 
 ### Data and methodology
 
-Yahoo Finance supplies implied volatility and open interest where available. Black–Scholes estimates missing gamma locally. Net exposure at each strike is signed call minus put gamma exposure, scaled by the contract multiplier and squared underlying price. The display uses millions of USD per 1% underlying move. The right panel reflects the expiries actually loaded.
+Yahoo Finance supplies implied volatility and open interest where available. Black–Scholes estimates missing gamma locally. Net exposure at each strike is signed call minus put gamma exposure, scaled by the contract multiplier and squared underlying price. The display uses millions of USD per 1% underlying move. The aggregate reflects the expiries actually loaded.
 
 Off hours, SPX and NDX can be estimated from ES=F and NQ=F. The last cash close is multiplied by the futures price relative to its reference at that cash close, using the same contract for both futures prices. Yahoo futures quotes may be delayed. Missing futures inputs fall back to a verified cash close where available. If Yahoo provides no usable index option chain, the index remains available as a price-only card and its GEX charts stay empty. Rate limits or missing symbols are reported in the interface. The CNN sentiment feed refreshes independently.
 
@@ -94,6 +112,8 @@ No API keys are needed. FINRA and Yahoo use a four-hour cache and CFTC uses a tw
 
 Released under the [MIT License](LICENSE). For education and research. Quotes can be delayed, incomplete or inaccurate. Estimated gamma exposure based on open interest does not identify actual dealer positions or predict prices. Nothing here is investment advice. External data is subject to its provider’s terms.
 
-### Tests
+### Development and tests
 
-`python -m unittest discover -s tests -v`
+Install the development tools with `python -m pip install -r requirements-dev.txt`. Run `ty check --error-on-warning gex tests` and `python -m pytest -q` with a working Tk window. The tests also support `python -m unittest discover -s tests -v`.
+
+For a [repeatable offline performance check](benchmarks/README.md) on macOS, use `python -m benchmarks.dashboard`. It runs the native window with temporary preferences, 20 demo tickers, both panels, 1,000 cached selections and 100 rounds of data replacement. Compare timing and resident memory on the same machine and Python/Tk build. The CLI smoke check is `python -m gex --provider demo --no-cnn --check SPY --all`.

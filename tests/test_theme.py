@@ -49,6 +49,7 @@ class ThemeTests(TestCase):
                 card["front"]["levels"] = [(26490, -10), (26540, 10)]
                 viewer.cards["NDX"] = card
                 viewer.open_sentiment()
+                assert viewer.sentiment_popup is not None
                 for theme in (DARK, LIGHT):
                     viewer.toggle_theme()
                     self.assertEqual(Settings(settings.path).values["theme"], theme.name)
