@@ -53,9 +53,10 @@ class Settings:
             raise LocalizedError("error.config_provider", choices=", ".join(PROVIDER_LABELS))
         if values["copy_template"] not in {"long", "overview"}:
             raise LocalizedError("error.config_template")
-        if not isinstance(values["watchlist"], list) or not all(isinstance(x, str) for x in values["watchlist"]):
-            raise LocalizedError("error.config_watchlist")
-        values["watchlist"] = list(dict.fromkeys(normalize_symbol(x) for x in values["watchlist"]))
+        for key in ("watchlist", "tracking"):
+            if not isinstance(values[key], list) or not all(isinstance(x, str) for x in values[key]):
+                raise LocalizedError("error.config_watchlist")
+            values[key] = list(dict.fromkeys(normalize_symbol(x) for x in values[key]))
         if not values["watchlist"]:
             values["selected_symbol"] = None
         elif values["selected_symbol"] not in values["watchlist"]:

@@ -8,6 +8,7 @@ Use Python 3.11+ with native Tcl/Tk. Install development dependencies with `pyth
 | [Defaults](config.example.json) | Watchlist, provider, analysis, refresh settings |
 | [CI](.github/workflows/tests.yml) | macOS and Windows release checks |
 | [Providers](gex/providers/AGENTS.md) | Pacing, expiry coverage and fallback |
+| [Probabilities](PROBABILITY.md) | Forecast definitions, validation, local history and replay |
 | [Benchmarks](benchmarks/README.md) | Offline Mac workload, timings and memory |
 
 - Define an observable acceptance condition, then deliver the shortest production change. Reserve design work for consequential choices. Simplify one element at a time and keep removals only when quality and behavior hold. Treat 100× faster delivery as a goal. Measure before claiming a speedup.

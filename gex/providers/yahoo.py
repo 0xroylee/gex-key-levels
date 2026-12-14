@@ -211,7 +211,23 @@ class YahooProvider(OptionChainProvider):
         meta = chart(cash_symbol, "5m", "1d")["meta"]
         return number(meta["regularMarketPrice"]), quote_time(meta["regularMarketTime"]), "quote.yahoo", None
 
+    def minutes(self, symbol, period="5d"):
+        upstream = {"SPX": "^SPX", "NDX": "^NDX"}.get(symbol, symbol.replace(".", "-"))
+        handle = self.ticker_factory(upstream)
+        data = self._request(handle.history, period=period, interval="1m", prepost=False,
+                             auto_adjust=False, timeout=8)
+        if data.empty:
+            return []
+        return [(int(index.timestamp()), float(o), float(h), float(l), float(c))
+                for index, o, h, l, c in data[["Open", "High", "Low", "Close"]].dropna().itertuples(name=None)]
+
     def snapshot(self, ticker, now, coverage="near"):
+        return self._snapshot(ticker, now, coverage)
+
+    def forecast_snapshot(self, ticker, now, dates):
+        return self._snapshot(ticker, now, "forecast", dates)
+
+    def _snapshot(self, ticker, now, coverage, requested: tuple = ()):
         index = ticker in SYMBOLS
         upstream = {"SPX": "^SPX", "NDX": "^NDX"}.get(ticker, ticker)
         if index:
@@ -244,6 +260,15 @@ class YahooProvider(OptionChainProvider):
         result = ChainSnapshot(ticker, "yahoo", spot, quote_at, datetime.now(UTC), quote_label, dates, change_pct=change)
         limit = self.options["max_expirations"]
         selected = dates[:1] if coverage == "near" else dates[:limit] if limit else dates
+        if coverage == "forecast":
+            selected = tuple(d for d in dates if d in requested)
+            if not selected:
+                raise ProviderError("error.yahoo_future")
+            raw = first_chain.underlying or {}
+            result.previous_close = number(raw.get("regularMarketPreviousClose"))
+            stamp = quote_time(raw.get("regularMarketTime"))
+            if stamp and stamp.astimezone(NY).date() == requested[0]:
+                result.opening = number(raw.get("regularMarketOpen"))
         warnings, loaded = [], []
         for expiry in selected:
             try:
@@ -258,7 +283,9 @@ class YahooProvider(OptionChainProvider):
                 if chain.calls is None or chain.puts is None:
                     raise ProviderError("error.chain_empty")
             except ProviderError:
-                if expiry == selected[0]:
+                if coverage == "forecast" and expiry != selected[-1]:
+                    continue
+                if expiry == selected[0] or not loaded:
                     raise
                 warnings.append(message("warning.yahoo_expiry", date=f"{expiry:%m-%d}"))
                 break
@@ -277,6 +304,8 @@ class YahooProvider(OptionChainProvider):
                     result.add_activity(expiry, side, oi, volume)
                     gamma = number(raw_gamma)
                     strike, sigma = number(strike), number(sigma)
+                    if coverage == "forecast" and strike and sigma and .005 <= sigma <= 5 and abs(strike / spot - 1) <= .05:
+                        result.iv_samples.setdefault(expiry, []).append((strike, side, sigma))
                     if gamma is None and strike and sigma:
                         gamma = black_scholes_gamma(spot, strike, sigma, years,
                                                    self.analysis["risk_free_rate"], self.analysis["dividend_yield"])

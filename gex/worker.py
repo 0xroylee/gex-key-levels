@@ -5,10 +5,11 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import logging
-from queue import Queue
+from queue import Empty, Queue
 from threading import Event, Thread
 from typing import Literal
 
+from .collector import Collector
 from .i18n import Message, error_message
 from .presentation import BoardCard, board_data
 from .providers import OptionChainProvider, ProviderError, YahooProvider, make_provider
@@ -90,18 +91,27 @@ class RefreshPlan:
 
 class QuoteWorker:
     def __init__(self):
+        self.collector = Collector()
         self.requests: Queue[Refresh | None] = Queue()
         self.messages: Queue[Result] = Queue()
         self.thread = Thread(target=self.run, daemon=True, name="gex-quotes")
         self.thread.start()
 
     def close(self):
+        self.collector.set_context(None)
         self.requests.put(None)
 
     def run(self):
         source, key = None, None
         try:
-            while (request := self.requests.get()) is not None:
+            while True:
+                try:
+                    request = self.requests.get(timeout=.5 if self.collector.context else None)
+                except Empty:
+                    self.collector.idle(source, datetime.now(UTC))
+                    continue
+                if request is None:
+                    return
                 options = request.settings
                 name = request.provider
                 if name == "yahoo" and not options["yahoo"]["allow_network"]:
@@ -122,13 +132,15 @@ class QuoteWorker:
                     result = Result(request, error=error_message(error))
                 self.messages.put(result)
         finally:
+            self.collector.close()
             if source:
                 source.close()
 
     @staticmethod
     def refresh(request: Refresh, source: OptionChainProvider) -> Result:
         if isinstance(source, YahooProvider):
-            source.retain(request.settings["watchlist"], request.cancelled, request.settings["selected_symbol"])
+            source.retain([*request.settings["watchlist"], *request.settings["tracking"]],
+                          request.cancelled, request.settings["selected_symbol"])
         if request.cancelled.is_set():
             return Result(request)
         if request.manual:

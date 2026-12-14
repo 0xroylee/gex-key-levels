@@ -171,6 +171,66 @@ class InteractiveTests(TestCase):
         self.assertEqual(set(app.cards), original)
 
 
+    def test_probability_controls_and_timeline(self):
+        from dataclasses import replace
+        from gex.collector import Tracking, Timeline
+        from gex.history import Score, Outcome
+        from gex.probability import predict
+        app = self.start()
+        self.settle(app)
+        panel = app.forecast
+        assert panel.current is not None
+        obs = panel.current.obs
+        self.assertTrue(obs.demo)
+        self.assertFalse((self.settings.data_dir / "forecasts.sqlite3").exists())
+        self.assertTrue(app.chart.find_withtag("prob"))
+        panel.expand.invoke()
+        self.root.update()
+        panel.exp_mode.current(1)
+        panel.exp_mode.event_generate("<<ComboboxSelected>>")
+        self.root.update()
+        self.assertEqual(panel.mode, "touch")
+        panel.plot.event_generate("<Button-1>", x=panel.plot.winfo_width()-35, y=75)
+        self.assertEqual(panel.reference, "custom")
+        self.assertIsNotNone(panel.target)
+        panel.exp_mode.current(2)
+        panel.exp_mode.event_generate("<<ComboboxSelected>>")
+        self.root.update()
+        with patch("gex.forecast_view.simpledialog.askstring", return_value="600,625"):
+            panel.input_button.invoke()
+        self.assertEqual(panel.custom, (600,625))
+        self.assertIn("600", panel.detail.cget("text"))
+        panel.close()
+        app.toggle_theme()
+        self.root.update()
+        self.assertEqual(panel.mode, "range")
+        # Inject a completed session at the queue boundary. No live network.
+        self.root.after_cancel(app.tick_job)
+        app.tick_job = None
+        panel.mode = "close"
+        panel.method = "walls"
+        app.cards["SPY"]["provider"] = "yahoo"
+        ctx = Tracking("SPY", (), self.settings.data_dir, False)
+        records = [predict(replace(obs, at=obs.at+i*300, spot=obs.spot+i, demo=False),
+                           {"close": Score(days=41, tested=26, coefficient=.15)}) for i in range(3)]
+        panel.timeline = Timeline(ctx, [obs.day], records, [Outcome(616., 599., 625.)]*3)
+        app.draw_chart()
+        panel.open()
+        self.root.update()
+        panel.slider.set(0)
+        self.root.update()
+        self.assertEqual(panel.index, 0)
+        self.assertIn("1/3", panel.stamp.cget("text"))
+        self.assertIn("616", panel.detail.cget("text"))
+        self.assertTrue(panel.trend.find_all())
+        self.assertIn("Validated", panel.stats.cget("text"))
+        self.assertIn("Learning", panel.stats.cget("text"))
+        panel.slider.set(2)
+        self.root.update()
+        self.assertIn("3/3", panel.stamp.cget("text"))
+        self.assertIn("Δ", panel.stamp.cget("text"))
+
+
 class GeometryTests(TestCase):
     def test_signed_bars_reference_lines_and_put_call(self):
         demo = DemoProvider().snapshot("SPY", datetime(2026, 12, 9, 15, tzinfo=UTC), "all")

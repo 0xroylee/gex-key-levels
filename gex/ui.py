@@ -17,6 +17,7 @@ from .config import normalize_symbol
 from .crowding_view import CrowdingPanel
 from .diagnostics_view import DiagnosticsPanel
 from .export import save_board
+from .forecast_view import ForecastPanel
 from .i18n import LOCALES, Translator, error_message, message
 from .model import NY
 from .providers import PROVIDER_LABELS
@@ -126,6 +127,8 @@ class Viewer:
         if not self.sentiment_feed:
             self.sentiment_state = "cnn.disabled"
         self.worker = QuoteWorker()
+        self.forecast = ForecastPanel(owner)
+        self.forecast.sync()
 
         window.title(f"{self.t('app.title')} v{__version__}")
         window.configure(bg=self.colors.ground)
@@ -224,6 +227,7 @@ class Viewer:
             for text in values:
                 submenu.add_radiobutton(label=text, value=text, variable=variable, command=action)
             menu.add_cascade(label=self.t(title), menu=submenu)
+        menu.add_command(label=self.t("p.tracking"), command=self.forecast.edit_tracking)
         menu.add_command(label=self.t("theme." + c.other().name), command=self.toggle_theme)
         menu.add_command(label=self.auto_text.get(), command=self.toggle)
         auto_index = menu.index("end")
@@ -339,8 +343,11 @@ class Viewer:
         self.far = self.label(detail, size=9, fg=self.colors.muted, justify="left", wraplength=650)
         self.far.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 5))
 
-        header = tk.Frame(detail, bg=c.ground)
-        header.grid(row=5, column=0, sticky="ew", padx=12)
+        controls = tk.Frame(detail, bg=c.panel)
+        controls.grid(row=5, column=0, sticky="ew", padx=12)
+        self.forecast.build(controls)
+        header = tk.Frame(controls, bg=c.ground)
+        header.pack(fill="x")
         header.grid_columnconfigure((0, 1), weight=1, uniform="chart")
         self.chart_front = self.button(header, "", lambda: self.show_tab("front"))
         self.chart_full = self.button(header, "", lambda: self.show_tab("all"))
@@ -354,6 +361,7 @@ class Viewer:
         self.chart = LevelChart(detail, c, self.font)
         self.chart.grid(row=6, column=0, sticky="nsew", padx=12)
         self.chart.bind("<Configure>", self.resize)
+        self.forecast.bind(self.chart)
         detail.bind("<Configure>", lambda event: self.wrap_notes(event.width))
         self.tech = self.label(detail, size=8, fg=self.colors.muted, justify="left", wraplength=650)
         self.tech.grid(row=7, column=0, sticky="ew", padx=12, pady=(6, 8))
@@ -470,6 +478,7 @@ class Viewer:
         self.selected = ticker
         self.tab = "all" if ticker in self.comparing else "front"
         self.config["selected_symbol"] = ticker
+        self.forecast.sync()
         self.persist()
         self.paint_tiles({previous, ticker})
         self.paint_panel()
@@ -514,6 +523,7 @@ class Viewer:
         if self.selected == ticker:
             self.selected = next(iter(self.config["watchlist"]), None)
         self.config["selected_symbol"] = self.selected
+        self.forecast.sync()
         self.persist()
         self.rebuild_tiles()
         self.paint_panel()
@@ -683,7 +693,10 @@ class Viewer:
                              takefocus=compare and not split,
                              cursor="hand2" if compare and not split else "arrow")
         empty = "status.unavailable" if self.selected in self.errors or (card and not card["front"]["levels"]) else "status.wait_chart"
-        self.chart.show(card, scopes, self.t(empty))
+        distribution = self.forecast.draw(card, compare)
+        if card:
+            self.chart_front.configure(text=self.t("p.profile") if distribution else board.scope_title(card["front"], self.t))
+        self.chart.show(card, scopes, self.t(empty), distribution)
 
     def set_status(self, text, color):
         self.last_status = (text, color)
@@ -748,6 +761,7 @@ class Viewer:
         self.cards.clear()
         self.errors.clear()
         self.plan.reset()
+        self.forecast.sync()
         self.next_expiry = None
         self.crowding.prune()
         self.persist()
@@ -833,10 +847,12 @@ class Viewer:
 
     def refresh(self):
         if self.selected:
+            self.forecast.sync(manual=True)
             self.request((self.selected,), manual=True)
 
     def toggle(self):
         self.config["auto_refresh"] = not self.config["auto_refresh"]
+        self.forecast.sync()
         self.auto_text.set(self.t("ui.pause" if self.config["auto_refresh"] else "ui.resume"))
         self.more_menu.entryconfigure(self.auto_index, label=self.auto_text.get())
         self.persist()
@@ -867,7 +883,7 @@ class Viewer:
         card = self.cards.get(self.selected)
         if not card:
             return
-        headings = [self.chart_front.cget("text")]
+        headings = [board.scope_title(card["front"], self.t)]
         if self.selected in self.comparing and card["all"]:
             headings.append(self.chart_full.cget("text"))
         else:
@@ -964,6 +980,7 @@ class Viewer:
                 self.paint_sentiment()
                 if self.sentiment_popup and self.sentiment_popup.winfo_exists():
                     self.draw_sentiment_detail()
+        self.forecast.tick()
         self.crowding.tick()
         self.updates.tick()
         self.diagnostics.tick()

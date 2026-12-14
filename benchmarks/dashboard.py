@@ -1,5 +1,6 @@
 """Run with python -m benchmarks.dashboard on a Mac with Tk. No network or user preferences."""
 from datetime import UTC, datetime, timedelta
+import argparse
 import gc
 from pathlib import Path
 from statistics import median, quantiles
@@ -32,7 +33,7 @@ def measure(label, count, action):
     print(f"{label}  n={count}  median={median(durations):.2f} ms  p95={p95:.2f} ms  RSS={rss()} MiB")
 
 
-def benchmark(folder):
+def benchmark(folder, probability=False):
     settings = Settings(Path(folder) / "config.json")
     symbols = settings.values["watchlist"] + [f"DEMO{i}" for i in range(13)]
     settings.values.update(watchlist=symbols, language="en")
@@ -57,7 +58,8 @@ def benchmark(folder):
             root.update()
 
         refresh(0)
-        app.comparing.update(symbols)
+        if not probability:
+            app.comparing.update(symbols)
         with patch.object(app, "request", lambda *args: None):
             measure("First chart", 1, lambda _: app.paint_panel())
             measure("Warm panel", 100, lambda _: app.paint_panel())
@@ -71,5 +73,7 @@ def benchmark(folder):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--probability", action="store_true", help="Use probability and GEX together")
     with TemporaryDirectory() as directory:
-        benchmark(directory)
+        benchmark(directory, parser.parse_args().probability)

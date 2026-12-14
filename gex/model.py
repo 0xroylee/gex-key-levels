@@ -110,6 +110,10 @@ class ChainSnapshot:
     change_pct: float | None = None
     activity: dict[tuple[date, str], tuple[int | None, int | None]] = field(default_factory=dict)
 
+    iv_samples: dict[date, list[tuple[float, str, float]]] = field(default_factory=dict)
+    previous_close: float | None = None
+    opening: float | None = None
+
     def __post_init__(self):
         if number(self.spot) is None or self.spot <= 0:
             raise LocalizedError("error.price")

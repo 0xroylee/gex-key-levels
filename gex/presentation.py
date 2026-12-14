@@ -256,9 +256,12 @@ class ChartGeometry:
 
 def chart_geometry(card: BoardCard, panel: g.Scope) -> ChartGeometry:
     """Shared data coordinates for native drawing and high-resolution export."""
-    low, high = axis_bounds(card)
-    spot = card["spot"]
-    visible = [(k, v) for k, v in panel["levels"] if low <= k <= high and abs(v) > g.ZERO]
+    return level_geometry(panel["levels"], card["spot"], card["near"], axis_bounds(card))
+
+
+def level_geometry(levels, spot, near, limits) -> ChartGeometry:
+    low, high = limits
+    visible = [(k, v) for k, v in levels if low <= k <= high and abs(v) > g.ZERO]
     bars = []
     for i, (strike, value) in enumerate(visible):
         height = (high - low) * .014
@@ -269,11 +272,11 @@ def chart_geometry(card: BoardCard, panel: g.Scope) -> ChartGeometry:
     values = [0.0] + [v for _, v in visible]
     vmin, vmax = min(values), max(values)
     padding = (vmax - vmin or 1) * .60
-    crossing = g.flip_nearby(dict(panel["levels"]), spot)
+    crossing = g.flip_nearby(dict(levels), spot)
     flip = crossing.estimate if crossing and low <= crossing.estimate <= high else None
     references = [spot] if flip is None else [spot, flip]
     labels = []
-    for sign, points in zip((1, -1), near_levels(panel["levels"], spot, card["near"])):
+    for sign, points in zip((1, -1), near_levels(visible, spot, near)):
         peak = max((pair for pair in visible if sign * pair[1] > 0),
                    key=lambda pair: abs(pair[1]), default=None)
         if peak and peak not in points:

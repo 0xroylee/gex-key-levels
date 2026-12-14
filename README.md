@@ -18,6 +18,12 @@ This independent fork builds on the work of 3YI29 and the original GEX Key Level
 2. 激活并安装依赖。在 Windows 命令提示符运行 `.venv\Scripts\activate.bat`，在 macOS 或 Linux 运行 `source .venv/bin/activate`，再运行 `python -m pip install -r requirements.txt`。
 3. 运行 `python -m gex`。使用 `python -m gex --provider demo --no-cnn` 可关闭情绪请求并离线查看带标记的模拟行情。
 
+## 盘中概率
+
+横向柱状图可切换收盘、触及和区间内概率。点击「概率 ↗」查看目标价、区间、模型状态和历史回放。模型优先采用当日到期隐含波动率，缺失时会标注周度折算。只有通过分标的、分模式的样本外验证，才显示 GEX 调整结果。模型估算不保证实际命中率。
+
+在「•••」菜单编辑跟踪列表。开启 Yahoo 自动刷新时，看板运行期间会在本地记录选中标的和核心标的的分钟行情与期权快照。详见[模型、数据与导入说明](PROBABILITY.md)。
+
 ## 应用内更新
 
 **分支提示** · 应用内更新仍指向原项目。安装原项目的更新可能覆盖本分支的改动。若要保留本分支的功能，请从 [0xroylee/gex-key-levels](https://github.com/0xroylee/gex-key-levels) 获取更新。
@@ -70,6 +76,12 @@ Python 3.11 or later with Tcl/Tk is required. On Windows, double-click `start.ba
 1. Create a virtual environment with `python -m venv .venv`.
 2. Activate it with `.venv\Scripts\activate.bat` in Windows Command Prompt or `source .venv/bin/activate` on macOS or Linux. Run `python -m pip install -r requirements.txt`.
 3. Start the dashboard with `python -m gex`. Use `python -m gex --provider demo --no-cnn` for labeled synthetic data without network access.
+
+### Intraday probabilities
+
+Switch between **Close**, **Touch** and **Range** in the horizontal chart. Select **Probability ↗** for targets, ranges, model status and session replay. The IV baseline prefers same-day expiry and labels the weekly fallback. A per-ticker, per-mode GEX adjustment appears only after passing historical checks.
+
+**••• → Tracking list** controls local collection for the core tickers plus the current selection. Yahoo auto-refresh records minute bars and option observations while the app is open. See [probability assumptions, local data and optional import](PROBABILITY.md).
 
 ### In-app updates
 

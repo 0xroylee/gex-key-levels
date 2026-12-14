@@ -1,6 +1,8 @@
 import argparse
 from datetime import UTC, datetime
+import sqlite3
 import logging
+from pathlib import Path
 import sys
 
 from .config import Settings, normalize_symbol
@@ -17,11 +19,17 @@ def main():
     parser.add_argument("--check", metavar="SYMBOL", help=t("cli.check"))
     parser.add_argument("--all", action="store_true", help=t("cli.all"))
     parser.add_argument("--no-cnn", action="store_true", help=t("cli.no_cnn"))
+    parser.add_argument("--import-history", type=Path, metavar="FILE", help=t("cli.import_history"))
     args = parser.parse_args()
     try:
         settings = Settings(args.config)
         t = Translator(settings.language)
         selected = args.provider or settings.values["provider"]
+        if args.import_history:
+            from .history import import_history
+            count = import_history(args.import_history, settings.data_dir, int(datetime.now(UTC).timestamp()))
+            print(t("cli.imported", count=count))
+            return 0
         if args.check:
             if callable(reconfigure := getattr(sys.stdout, "reconfigure", None)):
                 reconfigure(encoding="utf-8")
@@ -49,7 +57,7 @@ def main():
         Viewer(root, settings, selected, args.no_cnn)
         root.mainloop()
         return 0
-    except (OSError, ValueError, KeyError, TypeError, ImportError) as error:
+    except (OSError, ValueError, KeyError, TypeError, ImportError, sqlite3.Error) as error:
         if sys.stderr is not None:
             if callable(reconfigure := getattr(sys.stderr, "reconfigure", None)):
                 reconfigure(encoding="utf-8")

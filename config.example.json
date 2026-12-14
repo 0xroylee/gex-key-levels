@@ -15,6 +15,7 @@
   "copy_template": "overview",
   "display_timezone": "Asia/Shanghai",
   "refresh_seconds": 300,
+  "tracking": ["SPY", "QQQ", "NVDA", "SPX", "NDX"],
   "auto_refresh": true,
   "data_dir": "data",
   "analysis": {
